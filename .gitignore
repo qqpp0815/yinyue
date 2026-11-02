@@ -33,5 +33,12 @@ after-import.xml
 errors-flat.txt
 hs_err_pid*.log
 *.doc
+.e2e/
+nul
+*.bak
+*.xml
+!app/src/main/AndroidManifest.xml
+!app/src/main/res/**/*.xml
+!**/src/test/**/*.xml
 **/*.bad-backup
 app/graphify-out/

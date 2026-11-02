@@ -34,6 +34,14 @@ object PlaybackQueue {
     var onCurrentRemoved: ((Item) -> Unit)? = null
     val currentIndex: StateFlow<Int> = _index
 
+    /**
+     * 当前播放曲目的封面（车机投屏/通知栏大图用）：起播成功时由协调器按 MusicEntity.coverUrl 写入。
+     * 队列 Item 本身不带封面（构造点太多），这里单独缓存当前一曲即可满足 MediaSession 元数据需求。
+     */
+    private val _currentCover = MutableStateFlow<String?>(null)
+    val currentCoverUrl: StateFlow<String?> = _currentCover
+    fun setCurrentCover(url: String?) { _currentCover.value = url }
+
     val current: Item?
         get() = _items.value.getOrNull(_index.value)
 

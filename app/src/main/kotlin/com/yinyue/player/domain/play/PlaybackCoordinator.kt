@@ -96,6 +96,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     @Volatile
     private var autoSkipFailCount: Int = 0
 
+    /**
+     * 断流型提前结束计数：同一首歌连续"没播完就 ENDED"的次数（换歌清零、上限 3 次）。
+     * CDN 把流截断 → 播放器读到 EOF → ENDED，被当成自然播完就切下一首
+     * （用户报告"部分音乐一半就下一首"，0.13.44 修掉时长裁剪后仍现，2026-10-31 归因于此）。
+     */
+    @Volatile
+    private var prematureEndCount: Int = 0
+
     @Volatile
     private var playMode: PlayMode = PlayMode.DEFAULT
 
@@ -229,6 +237,25 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private suspend fun onTrackEnded() {
         val mv = currentMv
         if (currentMusicId == 0L && mv == null) return
+        // 断流型提前结束防护（用户报告"部分音乐一半就下一首"，0.13.44 修掉时长裁剪后仍现——
+        // CDN 把流截断 → 播放器读到 EOF → ENDED，被当成自然播完）。自然播完时 endedPos ≈ durationMs；
+        // 明显提前（<92% 且丢 10s 以上）先同曲从断点续播（playInternal 带断点重竞速并 seek 到断点），
+        // 连续 3 次仍提前结束则放行走正常切歌，避免死循环。NONE 模式不介入；MV 线有自己的重播逻辑。
+        if (mv == null && currentMusicId != 0L && playMode != PlayMode.NONE) {
+            val endedPos = PlayerController.position.value
+            val dur = _nowPlaying.value.durationMs ?: 0L
+            if (prematureEndCount < 3 && dur > 30_000L && endedPos > 10_000L &&
+                endedPos < dur * 92 / 100 && dur - endedPos > 10_000L
+            ) {
+                prematureEndCount++
+                android.util.Log.w(
+                    "YY-END",
+                    "提前结束 pos=${endedPos / 1000}s / dur=${dur / 1000}s，同曲从断点续播（第 $prematureEndCount 次）",
+                )
+                play(currentMusicId, endedPos)
+                return
+            }
+        }
         when (playMode) {
             PlayMode.SINGLE_LOOP -> {
                 if (mv != null) replayMv() else if (currentMusicId != 0L) play(currentMusicId, 0)
@@ -333,7 +360,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             val audioUrl = now.mvAudioUrl ?: return@launch
             val pos = PlayerController.position.value
             android.util.Log.i("YinYue", "downgradeToAudioOnly: video dropped at ${pos}ms, audio keeps playing")
-            val epoch = PlayerController.playUrl(audioUrl, now.songName, now.artistName, now.durationMs)
+            val epoch = PlayerController.playUrl(audioUrl, now.songName, now.artistName, now.durationMs, now.coverUrl)
             if (pos > 0) PlayerController.seekTo(pos)
             if (!PlaybackStartWaiter.wait(epoch, 2_500L)) {
                 android.util.Log.w("YinYue", "downgradeToAudioOnly failed; restore MV mode")
@@ -377,6 +404,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private suspend fun playInternal(musicId: Long, resumePositionMs: Long) {
         currentMv = null
         val sameSong = currentMusicId == musicId
+        if (!sameSong) prematureEndCount = 0 // 换歌即清"提前结束"计数（3 次上限针对同一首歌）
         currentMusicId = musicId
         val fromIdx = PlaybackQueue.currentIndex.value
         if (PlaybackQueue.syncIndexToAudio(musicId)) {
@@ -449,7 +477,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             deadlineAt: Long,
         ): Boolean {
             MusicCache.registerKey(musicId, resolved.url)
-            val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs)
+            val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs, music.coverUrl)
             if (startPos > 0) PlayerController.seekTo(startPos)
             if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) return false
             autoSkipFailCount = 0
@@ -711,7 +739,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         _nowPlaying.value = _nowPlaying.value.copy(switching = true)
         val resolved = SourceResolution.resolveOne(context, link, music)
         if (resolved != null) {
-            val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs)
+            val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs, music.coverUrl)
             if (resumeAt > 0) PlayerController.seekTo(resumeAt)
             if (PlaybackStartWaiter.wait(epoch, 2_500L)) {
                 _nowPlaying.value = _nowPlaying.value.copy(
@@ -790,6 +818,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                         music.songName,
                         music.artistName,
                         music.durationMs,
+                        music.coverUrl,
                     )
                     PlayerController.seekTo(position)
                     e
@@ -862,6 +891,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 music.songName,
                 music.artistName,
                 music.durationMs,
+                music.coverUrl,
             )
             if (startPosition > 0) PlayerController.seekTo(startPosition)
             if (PlaybackStartWaiter.wait(epoch, 2_500L)) {
@@ -887,6 +917,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             music.songName,
             music.artistName,
             null,
+            music.coverUrl,
         )
         if (startPosition > 0) PlayerController.seekTo(startPosition)
         if (!PlaybackStartWaiter.wait(epoch, 2_500L)) return false
@@ -953,8 +984,38 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         /** 在全局预算内等待起播：剩余不足 [minMs] 直接判失败，避免最后一条又吃满整段超时 */
         suspend fun awaitStartWithin(epoch: Int, deadlineAt: Long, idealMs: Long, minMs: Long): Boolean {
             val ms = budgetWithin(deadlineAt, idealMs, minMs) ?: return false
-            return PlaybackStartWaiter.wait(epoch, ms)
+            if (PlaybackStartWaiter.wait(epoch, ms)) return true
+            // 慢连接宽限（用户报告"歌单的第一首歌很容易跳到第二首"，2026-11-01）：
+            // 会话内首次播放要建 TCP+TLS 冷连接，理想窗（2.5s）内常常只完成握手还没缓冲出
+            // 首包 → 被判超时 → autoSkip 下一首；而下一首因连接已预热秒起——于是"第一首
+            // 总是跳"。判定：超时瞬间若播放器仍在 buffering（连接活着、在拉数据），
+            // 说明只是慢不是坏 → 继续等到总预算截止（4.5s），不突破用户 5s 承诺；
+            // 若 buffering 已停（真死链）→ 维持原判。
+            val st = PlayerController.state.value
+            if (grantSlowStartGrace(st, epoch)) {
+                // 宽限以剩余预算为上限，绝不越过 TOTAL_BOOT_BUDGET_MS（4.5s）。
+                // 旧实现 maxOf(remaining, 1500) 在预算耗尽后仍硬等 1.5s，把切歌拖到 6s
+                // （用户报告"切歌时间变长"，2026-11-02）。
+                // 下限 300ms 兜住状态轮询（200ms）与事件传播延迟的边界差。
+                val grace = slowStartGraceMs(deadlineAt, System.currentTimeMillis())
+                if (grace > 300) {
+                    android.util.Log.i(
+                        "YY-SPEED",
+                        "慢连接宽限 ${grace}ms（仍在 buffering，等首包）",
+                    )
+                    return PlaybackStartWaiter.wait(epoch, grace)
+                }
+            }
+            return false
         }
+
+        /** 慢连接宽限判定（纯函数，便于单测）：仅当错误纪元匹配且仍在缓冲时放行 */
+        fun grantSlowStartGrace(state: com.yinyue.player.player.PlayerUiState, epoch: Int): Boolean =
+            state.epoch == epoch && state.buffering && !state.isPlaying
+
+        /** 宽限时长：剩余预算与 1.5s 取小、非负（预算耗尽即 0，绝不越过 TOTAL_BOOT_BUDGET_MS） */
+        fun slowStartGraceMs(deadlineAt: Long, nowMs: Long): Long =
+            minOf(deadlineAt - nowMs, 1_500L).coerceAtLeast(0L)
 
         @Volatile
         private var instance: PlaybackCoordinator? = null

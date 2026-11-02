@@ -60,9 +60,6 @@ fun SettingsPage(
     val vm: SettingsViewModel = viewModel()
     val state by vm.state.collectAsState()
     var relay by remember(state.douyinRelay) { mutableStateOf(state.douyinRelay) }
-    var aliasA by remember { mutableStateOf("") }
-    var aliasB by remember { mutableStateOf("") }
-    var showAliasDialog by remember { mutableStateOf(false) }
     var showRelayDialog by remember { mutableStateOf(false) }
     var showQualityDialog by remember { mutableStateOf(false) }
     var showQualityPrefDialog by remember { mutableStateOf(false) }
@@ -226,25 +223,14 @@ fun SettingsPage(
             SettingRow("一键清理双缓存", onClick = vm::clearCaches)
         }
 
-        // ④ 原唱验证
-        item { GroupTitle("原唱验证") }
+        // ④ 原唱识别（全自动，2026-11-01：原"待定确认队列/别名表/实体合并拆分"三处人工入口移除）
+        item { GroupTitle("原唱识别") }
         item {
             SettingRow(
-                "待定确认队列",
-                subtitle = "多平台投票无法定论的实体；人工确认权重最高",
-                value = "${state.pendingCount} 项",
-                onClick = onOpenVerify,
-            )
-        }
-        item {
-            SettingRow("别名表（英文名 → 中文名）", value = "添加", onClick = { showAliasDialog = true })
-        }
-        item {
-            SettingRow(
-                "实体合并 / 拆分",
-                subtitle = "归一层误判时手动修复（同名拆开、误并合并）",
-                value = "打开",
-                onClick = onOpenRepair,
+                "自动识别",
+                subtitle = "多平台投票 + 音质/完整时长/平台权威度启发式自动判定原唱与翻唱，" +
+                    "无需人工确认；搜索与启动时自动生效",
+                value = "已启用",
             )
         }
 
@@ -452,45 +438,6 @@ fun SettingsPage(
                     },
                 ) { Text("清除") }
             },
-        )
-    }
-
-    if (showAliasDialog) {
-        AlertDialog(
-            onDismissRequest = { showAliasDialog = false },
-            title = { Text("添加别名") },
-            text = {
-                Column {
-                    Text(
-                        "英文名/艺名 → 中文标准名（新搜索生效）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = aliasA,
-                        onValueChange = { aliasA = it },
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        placeholder = { Text("别名，如 Jay Chou") },
-                        singleLine = true,
-                    )
-                    OutlinedTextField(
-                        value = aliasB,
-                        onValueChange = { aliasB = it },
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        placeholder = { Text("标准名，如 周杰伦") },
-                        singleLine = true,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.addAlias(aliasA, aliasB)
-                    aliasA = ""
-                    aliasB = ""
-                    showAliasDialog = false
-                }) { Text("添加") }
-            },
-            dismissButton = { TextButton(onClick = { showAliasDialog = false }) { Text("取消") } },
         )
     }
 

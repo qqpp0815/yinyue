@@ -1,6 +1,7 @@
 package com.yinyue.player.script
 
 import android.content.Context
+import android.util.Log
 import com.yinyue.player.data.db.AppDatabase
 import com.yinyue.player.data.db.entity.UserScriptEntity
 import com.yinyue.script.InvalidLxScriptException
@@ -11,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -24,6 +27,12 @@ import java.util.concurrent.ConcurrentHashMap
 class ScriptManager private constructor(private val db: AppDatabase, private val filesDir: java.io.File) {
 
     private val engines = ConcurrentHashMap<String, LxScriptEngine>()
+
+    /** 同一脚本的引擎重建/连通性测试互斥：防"手动点测试"与"后台批量检测"同 id 撞车
+     *  （并发 close/替换正在使用的 QuickJS 上下文有 native 崩溃风险，v0.13.47 加固） */
+    private val perIdMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+
+    private fun perIdMutex(id: String): Mutex = perIdMutexes.computeIfAbsent(id) { Mutex() }
 
     /** 脚本上报更新发生在沙箱回调线程，落库需要自己的作用域 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -41,20 +50,63 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         }
     }
 
-    /** 导入脚本：解析头注释 → 查重 → 持久化 → 立即连通性测试 */
-    suspend fun importScript(scriptText: String, sourceUrl: String = ""): UserScriptEntity = withContext(Dispatchers.IO) {
+    /** 导入结果：replaced=true 表示同名（同音源迭代版本）替换了旧版，oldVersion 为被替换版本号 */
+    data class ImportResult(
+        val entity: UserScriptEntity,
+        val replaced: Boolean,
+        val oldVersion: String?,
+    )
+
+    /** 同名判定键：归一（trim+小写）后的脚本名。名字相同即视为同一音源的迭代版本（用户约定） */
+    private fun UserScriptEntity.nameKey(): String = name.trim().lowercase()
+
+    /** 导入脚本：解析头注释 → 查重（同名替换 / 内容相同拒绝）→ 持久化 → 立即连通性测试。
+     *  同名不同版本 = 同一音源的迭代版本 → **新替换老**（保留 id/开关/优先级，引擎热替换）。 */
+    suspend fun importScript(scriptText: String, sourceUrl: String = ""): ImportResult = withContext(Dispatchers.IO) {
         val header = LxScriptHeaderParser.parse(scriptText) // 缺头注释抛 InvalidLxScriptException
-        // 数量上限（对齐 lx：最多 20 个自定义源）
         val existing = db.userScriptDao().allOnce()
+
+        // ① 同名替换：名字归一相同（版本可以不同）= 同一音源 → 新替换老
+        val nameNorm = (header.name ?: "").trim().lowercase()
+        if (nameNorm.isNotBlank()) {
+            val sameName = existing.filter { it.nameKey() == nameNorm }
+            if (sameName.isNotEmpty()) {
+                val target = sameName.maxByOrNull { it.createdAt }!! // 历史重复时替换最新一条
+                val replacedVersion = target.version.ifBlank { null }
+                if (contentDigest(target.scriptText) == contentDigest(scriptText)) {
+                    // 内容完全一致：无需替换，也无需新增
+                    throw InvalidLxScriptException("「${target.name}」已导入（v${target.version.ifBlank { "?" }}，内容相同），无需重复导入")
+                }
+                db.userScriptDao().applyScriptUpdate(
+                    id = target.id,
+                    text = scriptText,
+                    name = header.name ?: target.name,
+                    description = header.description ?: "",
+                    author = header.author ?: "",
+                    homepage = header.homepage ?: "",
+                    version = header.version ?: "",
+                )
+                if (sourceUrl.isNotBlank()) db.userScriptDao().updateSourceUrl(target.id, sourceUrl)
+                // 引擎热替换：旧内容引擎关掉，重连测试让新版本立即生效
+                engines[target.id]?.close()
+                engines.remove(target.id)
+                refreshScriptsSnapshot()
+                platformPriorityCache = null
+                val ok = runCatching { connectTest(target.id) }.getOrDefault(false)
+                if (ok) { loadFailedAt.remove(target.id) } else { loadFailedAt[target.id] = System.currentTimeMillis() }
+                refreshScriptsSnapshot()
+                platformPriorityCache = null
+                val fresh = db.userScriptDao().findById(target.id) ?: throw InvalidLxScriptException("替换失败：原音源已被删除")
+                return@withContext ImportResult(fresh.copy(lastTestOk = ok), replaced = true, oldVersion = replacedVersion)
+            }
+        }
+
+        // ② 数量上限（对齐 lx：最多 20 个自定义源）——替换分支不占名额，只有新增才检查
         if (existing.size >= MAX_SCRIPTS) {
             throw InvalidLxScriptException("自定义源数量已达上限（$MAX_SCRIPTS 个），请先删除部分")
         }
-        // 重复内容检测（对齐 lx：gz_ 前缀比对）
-        val digest = contentDigest(scriptText)
-        if (existing.any { contentDigest(it.scriptText) == digest }) {
-            val dup = existing.first { contentDigest(it.scriptText) == digest }
-            throw InvalidLxScriptException("导入失败，脚本内容与已有的源「${dup.name}」相同")
-        }
+        // （原"不同名但内容相同则拒绝"的 digest 查重已移除：列表查询不再加载脚本全文——
+        //   v0.13.49 CursorWindow 行溢出事故；跨名同内容的重复导入无害，用户可自行删除）
         val id = genScriptId()
         val entity = UserScriptEntity(
             id = id,
@@ -76,13 +128,39 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         if (ok) { loadFailedAt.remove(id) } else { loadFailedAt[id] = System.currentTimeMillis() }
         refreshScriptsSnapshot()
         platformPriorityCache = null
-        entity.copy(lastTestOk = ok)
+        ImportResult(entity.copy(lastTestOk = ok), replaced = false, oldVersion = null)
     }
 
     /** 在线导入：下载 URL（http/https，重定向 ≤3，大小 ≤9MB，对齐 lx 在线导入实现） */
-    suspend fun importFromUrl(url: String): UserScriptEntity = withContext(Dispatchers.IO) {
+    suspend fun importFromUrl(url: String): ImportResult = withContext(Dispatchers.IO) {
         val body = downloadScript(url)
         importScript(body, sourceUrl = url)
+    }
+
+    /**
+     * 存量同名音源去重：名字归一相同的组只保留 createdAt 最新的一条（用户最近导入的版本），
+     * 其余删除（引擎一并关闭）。启动时自动跑一次，历史重复导入的条目无需手动清理。
+     */
+    suspend fun dedupeScripts(): Int = withContext(Dispatchers.IO) {
+        val all = db.userScriptDao().allOnce()
+        val groups = all.groupBy { it.nameKey() }.filterKeys { it.isNotBlank() }
+        var removed = 0
+        for ((_, list) in groups) {
+            if (list.size <= 1) continue
+            val keep = list.maxByOrNull { it.createdAt }!!
+            for (old in list) {
+                if (old.id == keep.id) continue
+                engines.remove(old.id)?.close()
+                db.userScriptDao().delete(old.id)
+                removed++
+            }
+        }
+        if (removed > 0) {
+            Log.i("ScriptHealth", "同名音源去重：删除 $removed 条（保留各名字最新导入）")
+            refreshScriptsSnapshot()
+            platformPriorityCache = null
+        }
+        removed
     }
 
     /** 下载脚本文本（在线导入与检查更新共用同一套校验） */
@@ -211,13 +289,32 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
     ): UserScriptEntity = withContext(Dispatchers.IO) {
         val header = LxScriptHeaderParser.parse(scriptText)
         val existing = db.userScriptDao().allOnce()
-        val digest = contentDigest(scriptText)
         if (existing.size >= MAX_SCRIPTS) {
             throw InvalidLxScriptException("自定义源数量已达上限（$MAX_SCRIPTS 个），请先删除部分")
         }
-        if (existing.any { contentDigest(it.scriptText) == digest }) {
-            val duplicate = existing.first { contentDigest(it.scriptText) == digest }
-            return@withContext duplicate
+        // 同名替换（与 importScript 一致）：probe 候选同名 = 同源迭代 → 原地覆盖，不新增。
+        // 注意 existing 是 meta 查询（scriptText 为空串），不做内容级 digest 比对。
+        val nameNorm = (header.name ?: "").trim().lowercase()
+        val sameName = if (nameNorm.isBlank()) emptyList()
+        else existing.filter { it.name.trim().lowercase() == nameNorm }
+        if (sameName.isNotEmpty()) {
+            val target = sameName.maxByOrNull { it.createdAt }!!
+            db.userScriptDao().applyScriptUpdate(
+                id = target.id,
+                text = scriptText,
+                name = header.name ?: target.name,
+                description = header.description ?: "",
+                author = header.author ?: "",
+                homepage = header.homepage ?: "",
+                version = header.version ?: "",
+            )
+            if (sourceUrl.isNotBlank()) db.userScriptDao().updateSourceUrl(target.id, sourceUrl)
+            engines[target.id]?.close()
+            engines.remove(target.id)
+            refreshScriptsSnapshot()
+            platformPriorityCache = null
+            db.userScriptDao().updateTestResult(target.id, System.currentTimeMillis(), true)
+            return@withContext db.userScriptDao().findById(target.id) ?: target
         }
         val entity = UserScriptEntity(
             id = genScriptId(),
@@ -249,9 +346,27 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         return md.digest(script.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
-    /** 连通性测试：完整加载脚本并等待 inited（v3.0 healthcheck 约定） */
-    suspend fun connectTest(id: String): Boolean {
-        val row = db.userScriptDao().findById(id) ?: return false
+    /** 连通性测试：完整加载脚本并等待 inited（v3.0 healthcheck 约定）。
+     *  同 id 串行（perIdMutex），避免并发 close/替换正在使用的 QuickJS 上下文。
+     *  先 LENGTH 预检：超大 scriptText 行整行装不进 CursorWindow，findById 会崩。 */
+    suspend fun connectTest(id: String): Boolean = perIdMutex(id).withLock {
+        val len = db.userScriptDao().scriptTextLength(id) ?: return@withLock false
+        if (len > MAX_SAFE_SCRIPTTEXT_BYTES) {
+            Log.w("ScriptManager", "脚本 $id 全文 ${len}B 超过安全上限，检测跳过（防 CursorWindow 崩溃）")
+            recordConsole(id, "脚本全文 ${len}B 过大，无法加载（上限 500KB）")
+            db.userScriptDao().updateTestResult(id, System.currentTimeMillis(), false)
+            return@withLock false
+        }
+        // 引擎已加载 = 脚本此前已验证可初始化（启动预热/取链成功后常驻）。
+        // 直接复用，避免每次"检测全部/导入"都重新创建 QuickJS 引擎并等脚本
+        // 初始化阶段联网查更新（单脚本最坏 10s，串行叠加是"导入/检测慢"的主因，
+        // v0.13.50 优化）。若后续脚本自报失效，SourceSession 会重新探测。
+        val loaded = engines[id]
+        if (loaded != null) {
+            db.userScriptDao().updateTestResult(id, System.currentTimeMillis(), true)
+            return@withLock true
+        }
+        val row = db.userScriptDao().findById(id) ?: return@withLock false
         val ok = try {
             val engine = freshEngine(row)
             coroutineScope {
@@ -268,7 +383,7 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         }.also { ok ->
             db.userScriptDao().updateTestResult(id, System.currentTimeMillis(), ok)
         }
-        return ok
+        ok
     }
 
     suspend fun setEnabled(id: String, enabled: Boolean) {
@@ -356,8 +471,22 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         return deferred.await()
     }
 
-    /** 真正的加载实现（单飞已在外层去重） */
+    /** 脚本全文安全加载上限：超过即拒绝读取（整行装不进 CursorWindow，读取会崩） */
+    private val MAX_SAFE_SCRIPTTEXT_BYTES = 500_000L
+
+    /** 真正的加载实现（单飞已在外层去重）。
+     *  先 meta 读元数据 + SQL 层 LENGTH 预检：超大的 scriptText 行**整行装不进 CursorWindow**，
+     *  findById 一读就崩（v0.13.49 OPPO 实证）——超限脚本标记失败进入冷却，绝不触发全行读取。 */
     private suspend fun loadEngineNow(id: String): LxScriptEngine? {
+        val meta = db.userScriptDao().findMetaById(id) ?: return null
+        if (!meta.enabled) return null
+        val len = db.userScriptDao().scriptTextLength(id) ?: return null
+        if (len > MAX_SAFE_SCRIPTTEXT_BYTES) {
+            Log.w("ScriptManager", "脚本 $id 全文 ${len}B 超过安全上限，跳过加载（防 CursorWindow 崩溃）")
+            db.userScriptDao().updateTestResult(id, System.currentTimeMillis(), false)
+            loadFailedAt[id] = System.currentTimeMillis()
+            return null
+        }
         val row = db.userScriptDao().findById(id) ?: return null
         if (!row.enabled) return null
         return try {

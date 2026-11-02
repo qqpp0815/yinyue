@@ -50,7 +50,7 @@ object PriorityScorer {
 
     /**
      * 打分（**以原唱为主**，用户裁决 + v1.0 规则3 四级序）：
-     * `原唱×100 + 音质×10 + 来源权重`。
+     * `原唱×100 + 音质×10 + 来源权重`；**未知(-1) 不奖不罚（同翻唱档）**。
      *
      * 为什么改权重：文档两处规则原本冲突——v1.0 要求"原唱的高音质"优先（四级序：
      * 原唱高音质 > 原唱低音质 > 翻唱高音质 > 翻唱低音质），v3.0 §3.3 写的是"音质 > 脚本优先级 > 响应时间"。
@@ -58,13 +58,19 @@ object PriorityScorer {
      * 按用户"以原唱为主"的裁决，原唱升为主键（×100），音质次之（×10），来源权重再次。
      * 例：原唱无损 = 100+40+1 = 141；原唱320K = 131；翻唱无损 = 41 → 原唱恒在翻唱之前，与音质无关。
      * 同分时继续用「脚本优先级 → 响应时间 → id」在 SQL 侧兜底排序。
+     *
+     * **为什么未知不罚（2026-10-24，用户报告"原唱识别异常、原唱没优先"）**：
+     * 旧实现把 UNKNOWN(-1) 直接乘 100 = -100 分，而链接的 originTag 大量停留在 UNKNOWN
+     * （单平台歌凑不够 2 平台票、旧数据 artistKey 为空）——这些**可能是原唱**的链接被沉到
+     * 已确认翻唱之后，正是"原唱没有最高优先级"的来源。未知只是"还没证据"，不奖也不罚；
+     * 一旦投票/人工确认出原唱结论，由 SearchDispatcher.enforceLinkCapsForEntity 刷新链接标记。
      */
     fun score(qualityLevel: Int, isOriginal: Int, platform: String): Int =
-        isOriginal * 100 + qualityLevel * 10 + sourceWeight(platform)
+        (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight(platform)
 
     /** 打分（显式权重版，新增平台经注册表判定时用） */
     fun score(qualityLevel: Int, isOriginal: Int, sourceWeight: Int): Int =
-        isOriginal * 100 + qualityLevel * 10 + sourceWeight
+        (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight
 
     /** 排序比较器键：(score, scriptPriority, responseTimeMs) 降/降/升 */
     fun <T> comparator(

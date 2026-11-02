@@ -69,7 +69,6 @@ object SourceBatchProber {
         val appContext = context.applicationContext
         val manager = ScriptManager.get(appContext)
         val existing = manager.allScriptsOnce()
-        val existingDigests = existing.map { it.scriptText.hashCode() }.toHashSet()
         val importedUrls = existing.mapNotNull { it.sourceUrl }.toHashSet()
 
         progress.value = SourceProbeProgress(phase = SourceProbePhase.FETCHING)
@@ -155,14 +154,13 @@ object SourceBatchProber {
 
         var imported = 0
         for ((item, rank) in ranked) {
-            val digest = item.scriptText.hashCode()
-            if (digest in existingDigests) continue
+            // 候选去重由 importScriptForProbe 的"同名替换"兜底（existing meta 查询不再带
+            // 脚本全文，内容级 digest 已失效——重复候选会原地覆盖而非新增，行为正确）
             val entity = runCatching {
                 manager.importScriptForProbe(item.scriptText, item.url, rank)
             }.getOrNull()
             if (entity != null) {
                 imported++
-                existingDigests += digest
                 progress.value = progress.value.copy(
                     done = imported,
                     total = ranked.size,

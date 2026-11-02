@@ -79,6 +79,10 @@ class App : Application(), ImageLoaderFactory {
             runCatching {
                 com.yinyue.player.domain.search.SearchDispatcher.get(this@App).sweepLinkCaps()
             }
+            // 同名音源去重（2026-11-01）：同名不同版本的重复导入，保留最新一条，其余删除
+            runCatching {
+                com.yinyue.player.script.ScriptManager.get(this@App).dedupeScripts()
+            }
             runCatching {
                 com.yinyue.player.domain.play.SourceSession.observeNetwork(this@App)
                 com.yinyue.player.domain.play.SourceSession.recover(this@App)

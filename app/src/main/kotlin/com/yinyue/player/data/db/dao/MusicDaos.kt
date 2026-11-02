@@ -127,6 +127,10 @@ interface AudioLinkDao {
     @Query("UPDATE audio_link SET priorityScore = :score WHERE id = :id")
     suspend fun updatePriorityScore(id: Long, score: Int)
 
+    /** 刷新链接的原唱标记（实体验证结论变更后：人工确认/投票结论要落到链接上） */
+    @Query("UPDATE audio_link SET originTag = :tag WHERE id = :id")
+    suspend fun updateOriginTag(id: Long, tag: Int)
+
     @Query("UPDATE audio_link SET lastVerified = :ts WHERE id = :id")
     suspend fun updateLastVerified(id: Long, ts: Long)
 

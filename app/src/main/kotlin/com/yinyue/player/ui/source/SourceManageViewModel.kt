@@ -81,6 +81,18 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(SourceManageUiState())
     val state: StateFlow<SourceManageUiState> = _state
 
+    /** 导入结果消息：区分"新增"与"同名替换（新版本覆盖旧版本）" */
+    private fun importMessage(result: com.yinyue.player.script.ScriptManager.ImportResult): String {
+        val e = result.entity
+        val base = if (result.replaced) {
+            val old = result.oldVersion?.takeIf { it.isNotBlank() }?.let { "v$it → " } ?: ""
+            "已更新「${e.name}」（${old}v${e.version.ifBlank { "?" }}）"
+        } else {
+            "已导入「${e.name}」"
+        }
+        return "$base，连通性测试${if (e.lastTestOk == true) "通过" else "失败"}"
+    }
+
     /** 本地导入：读取所选脚本文件（仅支持在线导入与本地导入，不做剪贴板导入） */
     fun importFromFile(uri: Uri) {
         viewModelScope.launch {
@@ -89,10 +101,8 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
                 val text = getApplication<Application>().contentResolver
                     .openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                     ?: throw IllegalStateException("读取文件为空")
-                val entity = scriptManager.importScript(text)
-                _state.value = _state.value.copy(
-                    message = "已导入「${entity.name}」，连通性测试${if (entity.lastTestOk == true) "通过" else "失败"}",
-                )
+                val result = scriptManager.importScript(text)
+                _state.value = _state.value.copy(message = importMessage(result))
             } catch (e: com.yinyue.script.InvalidLxScriptException) {
                 _state.value = _state.value.copy(message = "无效的自定义源文件：${e.message}")
             } catch (e: Exception) {
@@ -110,10 +120,8 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _state.value = _state.value.copy(message = "下载中…")
             try {
-                val entity = scriptManager.importFromUrl(url)
-                _state.value = _state.value.copy(
-                    message = "已导入「${entity.name}」，连通性测试${if (entity.lastTestOk == true) "通过" else "失败"}",
-                )
+                val result = scriptManager.importFromUrl(url)
+                _state.value = _state.value.copy(message = importMessage(result))
             } catch (e: com.yinyue.script.InvalidLxScriptException) {
                 _state.value = _state.value.copy(message = e.message ?: "导入失败")
             } catch (e: Exception) {
@@ -132,9 +140,12 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
                     _state.value = _state.value.copy(message = "「${source.title}」已导入，无需重复")
                     return@launch
                 }
-                val entity = scriptManager.importFromUrl(source.url)
+                val result = scriptManager.importFromUrl(source.url)
                 _state.value = _state.value.copy(
-                    message = "已导入「${entity.name}」，连通性测试${if (entity.lastTestOk == true) "通过" else "未通过（服务端可能限流，可稍后重测）"}",
+                    message = importMessage(result).replace(
+                        "连通性测试失败",
+                        "连通性测试未通过（服务端可能限流，可稍后重测）",
+                    ),
                 )
             } catch (e: Exception) {
                 _state.value = _state.value.copy(message = "导入「${source.title}」失败：${e.message}")

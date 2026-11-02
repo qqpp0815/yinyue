@@ -95,7 +95,13 @@ class MvSearchEngine private constructor(private val context: Context) {
         music: MusicEntity,
         top: List<com.yinyue.domain.mv.MvFilterChain.Scored>,
     ) {
-        if (music.verifiedOriginal == com.yinyue.player.data.db.entity.OriginalState.USER_CONFIRMED) return
+        // 音频侧已落 ORIGINAL/人工确认的不覆盖（2026-11-02）：
+        // MV 信号融合只在"无结论/PENDING/SUSPECT_COVER"时回写；否则音频侧基于
+        // 多平台投票的 ORIGINAL 会被 B站单条 MV 信号降成 SUSPECT_COVER，
+        // 导致播放时原唱被压后（用户报告"试了几首都不对，都不是原唱"）。
+        if (music.verifiedOriginal == com.yinyue.player.data.db.entity.OriginalState.USER_CONFIRMED ||
+            music.verifiedOriginal == com.yinyue.player.data.db.entity.OriginalState.ORIGINAL
+        ) return
         val first = top.firstOrNull() ?: return
         val matched = true
         val official = first.candidate.official || first.candidate.title.contains("官方")

@@ -15,10 +15,24 @@ class PriorityScorerTest {
         assertEquals(131, PriorityScorer.score(3, PriorityScorer.ORIGINAL, "wy"))
         // 翻唱无损：0 + 40 + 1 = 41（低于任何原唱档位）
         assertEquals(41, PriorityScorer.score(4, PriorityScorer.COVER, "kw"))
-        // 未知原唱128K：-100 + 20 + 1 = -79（未知排最后）
-        assertEquals(-79, PriorityScorer.score(2, PriorityScorer.UNKNOWN_ORIGIN, "kg"))
+        // 未知原唱128K：0 + 20 + 1 = 21（**未知不奖不罚**——它可能是原唱，
+        //  旧实现 -1*100 = -79 把大量 UNKNOWN 链接沉到已确认翻唱之后，
+        //  正是"原唱识别异常、原唱没优先"的来源，2026-10-24 修正）
+        assertEquals(21, PriorityScorer.score(2, PriorityScorer.UNKNOWN_ORIGIN, "kg"))
         // MV 音轨（来源权重 0）原唱无损：100 + 40 + 0 = 140
         assertEquals(140, PriorityScorer.score(4, PriorityScorer.ORIGINAL, "bilibili"))
+    }
+
+    @Test
+    fun `未知不惩罚 同音质与翻唱同分 但原唱照旧压过一切`() {
+        val unknownHq = PriorityScorer.score(4, PriorityScorer.UNKNOWN_ORIGIN, "kw") // 0+40+1 = 41
+        val coverHq = PriorityScorer.score(4, PriorityScorer.COVER, "kw")            // 41
+        val originalHq = PriorityScorer.score(4, PriorityScorer.ORIGINAL, "kw")      // 141
+        // 未知与同音质翻唱同分（不惩罚），但绝不低于翻唱
+        assertEquals(coverHq, unknownHq)
+        assertTrue(originalHq > unknownHq)
+        // 未知高音质 必须高于 已确认翻唱低音质（旧实现 -79 < 21，违背"未知可能是原唱"）
+        assertTrue(unknownHq > PriorityScorer.score(2, PriorityScorer.COVER, "kw"))
     }
 
     @Test

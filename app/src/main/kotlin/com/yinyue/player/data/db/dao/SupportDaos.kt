@@ -85,16 +85,50 @@ interface UserScriptDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(script: UserScriptEntity)
 
-    @Query("SELECT * FROM user_script ORDER BY priority DESC, createdAt DESC")
+    // 文本列显式 CAST(TEXT)：历史数据里个别列被以 BLOB 类型写入（导入脚本带异常字节），
+    // CursorWindow.getString 遇 BLOB 直接抛 SQLiteException → 启动闪退
+    // （用户报告"反复开/后台再开闪退 2 次"，crash_last.txt 实证，2026-10-31）。
+    // CAST 在 SQL 层完成转换，Cursor 拿到的已是 TEXT。
+    companion object {
+        const val SCRIPT_COLUMNS =
+            "id, CAST(name AS TEXT) AS name, CAST(description AS TEXT) AS description, " +
+                "CAST(author AS TEXT) AS author, CAST(homepage AS TEXT) AS homepage, " +
+                "CAST(version AS TEXT) AS version, CAST(scriptText AS TEXT) AS scriptText, " +
+                "enabled, priority, createdAt, lastTestAt, lastTestOk, allowShowUpdateAlert, " +
+                "CAST(sourceUrl AS TEXT) AS sourceUrl, CAST(reportedUpdateJson AS TEXT) AS reportedUpdateJson"
+
+        /**
+         * 列表用的**轻量列**：不含 scriptText（脚本全文，单条可到数百 KB~MB 级）。
+         * v0.13.49 事故：all()/allOnce() 全量带 scriptText，某条大脚本行装不进
+         * CursorWindow（默认 2MB）→ "Couldn't read row 2, col 0" → 音源管理页/启动
+         * 主线程崩溃（crash_last.txt 实证 0.13.49 OPPO）。列表消费方（卡片展示、快照、
+         * 去重）都只需要元数据；**脚本全文只在单条 findById 读取**。
+         */
+        const val SCRIPT_META_COLUMNS =
+            "id, CAST(name AS TEXT) AS name, CAST(description AS TEXT) AS description, " +
+                "CAST(author AS TEXT) AS author, CAST(homepage AS TEXT) AS homepage, " +
+                "CAST(version AS TEXT) AS version, '' AS scriptText, " +
+                "enabled, priority, createdAt, lastTestAt, lastTestOk, allowShowUpdateAlert, " +
+                "CAST(sourceUrl AS TEXT) AS sourceUrl, CAST(reportedUpdateJson AS TEXT) AS reportedUpdateJson"
+    }
+
+    @Query("SELECT $SCRIPT_META_COLUMNS FROM user_script ORDER BY priority DESC, createdAt DESC")
     fun all(): Flow<List<UserScriptEntity>>
 
-    @Query("SELECT * FROM user_script ORDER BY priority DESC, createdAt DESC")
+    @Query("SELECT $SCRIPT_META_COLUMNS FROM user_script ORDER BY priority DESC, createdAt DESC")
     suspend fun allOnce(): List<UserScriptEntity>
 
-    @Query("SELECT * FROM user_script WHERE enabled = 1 ORDER BY priority DESC, createdAt DESC")
+    @Query("SELECT $SCRIPT_META_COLUMNS FROM user_script WHERE enabled = 1 ORDER BY priority DESC, createdAt DESC")
     suspend fun enabledScripts(): List<UserScriptEntity>
 
-    @Query("SELECT * FROM user_script WHERE id = :id")
+    @Query("SELECT $SCRIPT_META_COLUMNS FROM user_script WHERE id = :id")
+    suspend fun findMetaById(id: String): UserScriptEntity?
+
+    /** 脚本全文长度（SQL 层计算，不装 CursorWindow）——大行预检用 */
+    @Query("SELECT LENGTH(scriptText) FROM user_script WHERE id = :id")
+    suspend fun scriptTextLength(id: String): Long?
+
+    @Query("SELECT $SCRIPT_COLUMNS FROM user_script WHERE id = :id")
     suspend fun findById(id: String): UserScriptEntity?
 
     @Query("UPDATE user_script SET enabled = :enabled WHERE id = :id")
@@ -111,6 +145,10 @@ interface UserScriptDao {
 
     @Query("UPDATE user_script SET reportedUpdateJson = :json WHERE id = :id")
     suspend fun setReportedUpdate(id: String, json: String)
+
+    /** 同名替换导入时刷新来源地址（新导入的 URL 覆盖旧来源，2026-11-01 去重改造） */
+    @Query("UPDATE user_script SET sourceUrl = :url WHERE id = :id")
+    suspend fun updateSourceUrl(id: String, url: String)
 
     /** 应用更新：替换脚本内容并刷新头注释解析出的元信息 */
     @Query(

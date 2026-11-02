@@ -2,9 +2,9 @@
 
 ## 当前版本
 
-- 源码版本：`v0.13.42`
-- `versionCode`：`80`
-- 最新调试包：`app/build/outputs/apk/debug/YinYue-v0.13.42.apk`
+- 源码版本：`v0.13.51`
+- `versionCode`：`89`
+- 最新调试包：`app/build/outputs/apk/debug/YinYue-v0.13.51.apk`
 
 ## 洛雪端到端状态
 
@@ -42,9 +42,20 @@
 20. 音源管理页新增“检测全部”入口，实时显示检测进度、正常数与失败数，结果写回 `lastTestOk`。
 21. 应用启动完成脚本预热后自动执行一次已导入源健康检测，及时暴露失效源。
 22. 版本号更新为 `0.13.42 / 80`。
+23. **原唱/翻唱识别收口（2026-11-02）**：实体基准歌手改为"组内跨平台投票主流"，不再用搜索第一条；单平台/票数不足时保持 PENDING 绝不写 SUSPECT_COVER；`enforceLinkCapsForEntity` 只在主流=实体歌手时裁剪；PENDING 时与实体歌手一致的链接从历史 COVER 纠偏回 ORIGINAL；`AutoOriginalityResolver` 加 `MIN_PLATFORM_VOTES=2`；MV `fuseOriginality` 不覆盖已有 ORIGINAL。
+24. **切歌时间修正（2026-11-02）**：`slowStartGraceMs` 以剩余预算为上限、耗尽为 0，不再硬等 1.5s 拖到 6s；全局预算仍 4.5s。
+25. **打开应用第一首歌跳过修复**：慢连接宽限（buffering 仍活着继续等），不误判死链。
+26. **音源导入/检测提速**：`connectTest` 复用已加载引擎；`ScriptHealthChecker` 改回并发 2；大脚本 500KB 上限防 CursorWindow 崩溃；同名音源去重。
+27. **图标更换**：新增自适应图标（渐变紫背景 + 白色音符），解决默认图标丑。
 
 ## 当前验证
 
+- 全量单测 `:core-domain:test :core-script:test :app:testDebugUnitTest` BUILD SUCCESSFUL。
+- `:app:assembleDebug` 成功，`YinYue-v0.13.51.apk` 生成。
+- 模拟器启动无闪退，健康检测 4ms 完成（复用已加载引擎）。
+- 数据库验证：`musicId=1`（晴天/周杰伦）链接 `priorityScore=141` 原唱排前、`41` 翻唱排后。
+- 搜索 UI 验证：《勇气》搜索结果显示"原唱"标签。
+- 模拟器测试脚本源全失败属预期（假数据非真实源），真源端到端已通过 `RealSourceEndToEndTest` 验证。
 - `:app:assembleDebug` 成功。
 - `aapt dump badging` 确认 `versionCode=76`、`versionName=0.13.38`。
 - 雷电模拟器安装成功并启动成功。

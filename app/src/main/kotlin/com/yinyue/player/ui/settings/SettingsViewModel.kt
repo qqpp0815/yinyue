@@ -169,18 +169,34 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 人工确认为原唱（权重最高，覆盖算法结论） */
+    /** 人工确认为原唱（权重最高，覆盖算法结论）。结论要**落到链接**：
+     *  与实体歌手一致的链接刷成 ORIGINAL、其余刷成 COVER 并重算优先级分——
+     *  此前只写实体级状态，"确认为原唱后原唱仍不排前面"（用户报告，2026-10-24）。 */
     fun confirmOriginal(musicId: Long) {
         viewModelScope.launch {
             db.musicDao().updateVerified(musicId, OriginalState.USER_CONFIRMED, 1.0f)
+            runCatching {
+                val entity = db.musicDao().findById(musicId)
+                if (entity != null) {
+                    com.yinyue.player.domain.search.SearchDispatcher.get(getApplication())
+                        .enforceLinkCapsForEntity(musicId, entity.artistName)
+                }
+            }
             refreshPending()
         }
     }
 
-    /** 人工标为翻唱（不再显示原唱标签） */
+    /** 人工标为翻唱（不再显示原唱标签）。同样落到链接：全部刷成 COVER 并重算优先级分。 */
     fun markAsCover(musicId: Long) {
         viewModelScope.launch {
             db.musicDao().updateVerified(musicId, OriginalState.USER_MARKED_COVER, 0f)
+            runCatching {
+                val entity = db.musicDao().findById(musicId)
+                if (entity != null) {
+                    com.yinyue.player.domain.search.SearchDispatcher.get(getApplication())
+                        .enforceLinkCapsForEntity(musicId, entity.artistName)
+                }
+            }
             refreshPending()
         }
     }

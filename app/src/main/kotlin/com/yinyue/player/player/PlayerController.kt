@@ -168,18 +168,26 @@ object PlayerController {
         }, { it.run() })
     }
 
-    /** 起播新音频；返回本次尝试的纪元（awaitPlaybackStart 用它区分旧状态） */
-    fun playUrl(url: String, title: String? = null, artist: String? = null, durationMs: Long? = null): Int {
+    /** 起播新音频；返回本次尝试的纪元（awaitPlaybackStart 用它区分旧状态）。
+     *  coverUrl：车机投屏/通知栏大图（MediaSession MediaMetadata.artworkUri）。 */
+    fun playUrl(
+        url: String,
+        title: String? = null,
+        artist: String? = null,
+        durationMs: Long? = null,
+        coverUrl: String? = null,
+    ): Int {
         val epoch = nextEpoch()
         // 换歌：位置从 0 开始（否则进度条会在新歌开头短暂停在上一首的位置）；清掉 seek 回落保护
         seekHold.reset()
         _position.value = 0
+        com.yinyue.player.domain.play.PlaybackQueue.setCurrentCover(coverUrl)
         onMain {
             val c = controller ?: return@onMain
             _state.value = _state.value.copy(
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
             )
-            c.setMediaItem(PlaybackService.buildMediaItem(url, title, artist, durationMs))
+            c.setMediaItem(PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl))
             c.prepare()
             c.play()
         }
@@ -194,10 +202,12 @@ object PlayerController {
         artist: String? = null,
         startPositionMs: Long = 0,
         durationMs: Long? = null,
+        coverUrl: String? = null,
     ): Int {
         val epoch = nextEpoch()
         seekHold.reset()
         _position.value = startPositionMs.coerceAtLeast(0)
+        com.yinyue.player.domain.play.PlaybackQueue.setCurrentCover(coverUrl)
         onMain {
             val c = controller ?: return@onMain
             _state.value = _state.value.copy(
@@ -211,7 +221,10 @@ object PlayerController {
                 .setUri(audioUrl)
                 .setMimeType(androidx.media3.common.MimeTypes.AUDIO_MP4)
                 .setMediaMetadata(
-                    androidx.media3.common.MediaMetadata.Builder().setTitle(title).setArtist(artist).build(),
+                    androidx.media3.common.MediaMetadata.Builder()
+                        .setTitle(title).setArtist(artist)
+                        .setArtworkUri(coverUrl?.let { android.net.Uri.parse(it) })
+                        .build(),
                 )
                 .setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build())
                 .build()

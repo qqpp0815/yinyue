@@ -238,14 +238,34 @@ class SearchDispatcher private constructor(private val context: Context) {
 
         val results = ArrayList<SongResult>(mergedGroups.size)
         for ((key, group) in mergedGroups) {
-            val first = group.first()
+            // 实体基准歌手 = 组内跨平台投票主流（原唱最可能是多平台一致的那个歌手），
+            // 而不是 group.first()（搜索输入顺序，可能恰是翻唱）。
+            // 2026-11-02 修正：旧实现用 first.artistName 当实体歌手，若第一条是翻唱者，
+            // 整个"原唱基准"就错了——投票/自动裁决/播放匹配全部跟着错（用户报告
+            // "试了几首都不对，都不是原唱"）。
+            val groupVotes = com.yinyue.domain.match.OriginalityVoter.tally(
+                group.map {
+                    com.yinyue.domain.match.OriginalityVoter.Vote(
+                        com.yinyue.domain.normalize.NameCleaner.coreKey(it.artistName),
+                        it.platform,
+                    )
+                },
+            )
+            val mainstreamKey = groupVotes.maxByOrNull { it.value }?.key
+            val first = group.firstOrNull { t ->
+                com.yinyue.domain.normalize.NameCleaner.coreKey(t.artistName) == mainstreamKey
+            } ?: group.first()
+            // key 也随主流基准重算：模糊合并时 key 由组内第一条算出，若第一条是翻唱者，
+            // 与实体 normalizedKey（主流歌手）不一致会导致 findByNormalizedKey 查不到、
+            // 同一首歌反复建实体。
+            val effectiveKey = if (mainstreamKey != null) coreKeyOf(first, dedupMode, alias) else key
             // 显示名用清洗后的核心名（"晴天+告白气球 (Live)" → "晴天"）
             val displayName = com.yinyue.domain.normalize.NameCleaner.coreSongName(first.songName)
             val songNorm = MetadataNormalizer.normalizeSong(displayName)
             val artistNorm = MetadataNormalizer.normalizeArtist(first.artistName, alias)
             // 时长综合：取组内各平台时长的众数（不因第一条为空就丢掉）
             val groupDuration = bestDurationOf(group)
-            var entity = db.musicDao().findByNormalizedKey(key)
+            var entity = db.musicDao().findByNormalizedKey(effectiveKey)
             if (entity == null) {
                 // 命中已有实体（任一模糊成员）则复用，避免重复建实体
                 outer@ for (t in group) {
@@ -335,9 +355,16 @@ class SearchDispatcher private constructor(private val context: Context) {
                     ),
                 )
             }
-            // 实体级原唱结论：多平台一致时判原唱（用户已人工确认的不覆盖）
-            if (com.yinyue.domain.match.OriginalityVoter.hasTrustedOriginal(artistVotes) &&
-                !entity?.verifiedOriginal.isUserConfirmed()
+            // 实体级原唱结论（用户已人工确认的永不覆盖）：
+            // ① 多平台一致（≥2 平台票）→ 自动 ORIGINAL；
+            // ② 投票定不了（单平台/平票）→ 保持 PENDING，**绝不写 SUSPECT_COVER**。
+            //    2026-11-02 修正：单平台组内"主流众数"往往就是翻唱者（搜索组常把
+            //    同名翻唱并入同一实体），旧实现把非实体歌手判 SUSPECT_COVER 后
+            //    enforceLinkCapsForEntity 会把原唱链接刷 COVER 并裁剪 →"试了几首
+            //    都不对、都不是原唱"。保持 PENDING 时链接 originTag=UNKNOWN 不罚分，
+            //    排序仍会自然把疑似原唱置前；确认证据出现后再落结论。
+            if (!entity?.verifiedOriginal.isUserConfirmed() &&
+                com.yinyue.domain.match.OriginalityVoter.hasTrustedOriginal(artistVotes)
             ) {
                 db.musicDao().updateVerified(musicId, OriginalState.ORIGINAL, null)
             }
@@ -363,6 +390,7 @@ class SearchDispatcher private constructor(private val context: Context) {
      * 全库整理：把"以原唱为主"的限量规则应用到**已有的所有实体**。
      * 只对搜索结果里出现的实体做裁剪会漏掉孤儿实体（实测存在两个《勇气》实体：新实体已按规则裁剪，
      * 旧实体 60 条原样留着），所以启动时扫一遍链接过多的实体。
+     * 尾部顺带把全库 PENDING（原"待定确认队列"）实体自动裁决掉——用户要求全自动、不再人工。
      */
     suspend fun sweepLinkCaps() {
         val ids = db.audioLinkDao().musicIdsWithManyLinks(
@@ -375,6 +403,44 @@ class SearchDispatcher private constructor(private val context: Context) {
         if (ids.isNotEmpty()) {
             android.util.Log.i("YY-DL", "全库链接整理完成，检查 ${ids.size} 个实体")
         }
+        autoResolvePendingOriginality()
+    }
+
+    /**
+     * 全库 PENDING 实体自动裁决（存量清理，2026-11-01 起，2026-11-02 收紧）：
+     * 只有**跨平台投票（≥2 平台）且主流歌手与实体歌手一致**才落 ORIGINAL；
+     * 票数不足或主流不是实体歌手 → 保持 PENDING（绝不写 SUSPECT_COVER）。
+     * 修正原因：旧实现把"单平台组内主流/非实体歌手"判 SUSPECT_COVER，随后
+     * enforceLinkCapsForEntity 会裁剪链接——单平台搜索组常把同名翻唱并入同一
+     * 实体，原唱被当翻唱裁掉（用户报告"试了几首都不对，都不是原唱"）。
+     */
+    suspend fun autoResolvePendingOriginality(): Int {
+        val pendings = db.musicDao().pendingVerification()
+        var resolved = 0
+        for (p in pendings) {
+            val links = db.audioLinkDao().listByMusicOrdered(p.id)
+            val votes = com.yinyue.domain.match.OriginalityVoter.tally(
+                links.filter { it.artistKey.isNotBlank() }.map {
+                    com.yinyue.domain.match.OriginalityVoter.Vote(it.artistKey, it.platform)
+                },
+            )
+            val entityKey = com.yinyue.domain.normalize.NameCleaner.coreKey(p.artistName)
+            // 只有主流=实体歌手才落 ORIGINAL；其余（票数不足/主流是翻唱者）保持 PENDING
+            if (!com.yinyue.domain.match.OriginalityVoter.hasTrustedOriginal(votes)) continue
+            val mainstream = votes.maxByOrNull { it.value }?.key ?: continue
+            if (mainstream != entityKey) continue
+            db.musicDao().updateVerified(
+                p.id,
+                OriginalState.ORIGINAL,
+                null,
+            )
+            enforceLinkCapsForEntity(p.id, p.artistName)
+            resolved++
+        }
+        if (resolved > 0) {
+            android.util.Log.i("YY-DL", "原唱自动裁决完成：${resolved}/${pendings.size} 个待定实体已自动判定")
+        }
+        return resolved
     }
 
     /**
@@ -390,6 +456,19 @@ class SearchDispatcher private constructor(private val context: Context) {
         //   ① 回填演唱者（artistKey 是 v4 新增，旧链接为空）
         //   ② 修正音质档位（bestQuality 曾按枚举序号比较取到最差档，旧链接普遍被记成 128K）
         //   ③ 按现行公式重算优先级分（公式已改为"原唱×100 + 音质×10 + 权重"）
+        //   ④ **实体验证结论落到链接**（用户报告"确认为原唱后原唱仍不优先"，2026-10-24）：
+        //      实体被人工确认为原唱/自动判定原唱时，与实体歌手一致的链接刷成 ORIGINAL、
+        //      其余（artistKey 已知）刷成 COVER；被人工标为翻唱时全部刷成 COVER。
+        //      此前 confirmOriginal 只写实体级 verifiedOriginal，链接的 originTag/priorityScore 原地不动。
+        val entity = db.musicDao().findById(musicId)
+        val confirmedOriginal = entity != null && (
+            entity.verifiedOriginal == OriginalState.USER_CONFIRMED ||
+                entity.verifiedOriginal == OriginalState.ORIGINAL
+            )
+        val markedCover = entity?.verifiedOriginal == OriginalState.USER_MARKED_COVER
+        val entityKey = com.yinyue.domain.normalize.NameCleaner.coreKey(
+            entity?.artistName ?: entityArtistName,
+        )
         var fixed = 0
         links.forEach { l ->
             if (l.artistKey.isBlank()) {
@@ -408,9 +487,27 @@ class SearchDispatcher private constructor(private val context: Context) {
                 db.audioLinkDao().updateQualityLevel(l.id, newLevel)
                 fixed++
             }
+            // ④ 验证结论 → 链接标记（artistKey 为空的保持原状，不误伤）
+            //    else 分支额外纠偏：实体无人工翻唱结论（PENDING/自动 SUSPECT_COVER）时，
+            //    与实体歌手一致的链接若有历史 COVER 标记（旧版误刷）→ 刷回 ORIGINAL。
+            //    2026-11-02：旧实现把"非实体歌手的链接"刷 COVER，单平台歌曲的实体歌手
+            //    常被误当翻唱者，真原唱链接被压——这里保证疑似原唱永远优先。
+            val newTag = when {
+                markedCover -> com.yinyue.domain.match.PriorityScorer.COVER
+                confirmedOriginal && l.artistKey.isNotBlank() ->
+                    if (l.artistKey == entityKey) com.yinyue.domain.match.PriorityScorer.ORIGINAL
+                    else com.yinyue.domain.match.PriorityScorer.COVER
+                !confirmedOriginal && !markedCover && l.artistKey.isNotBlank() && l.artistKey == entityKey ->
+                    com.yinyue.domain.match.PriorityScorer.ORIGINAL
+                else -> l.originTag
+            }
+            if (newTag != l.originTag) {
+                db.audioLinkDao().updateOriginTag(l.id, newTag)
+                fixed++
+            }
             val recomputed = com.yinyue.domain.match.PriorityScorer.score(
                 qualityLevel = newLevel,
-                isOriginal = l.originTag,
+                isOriginal = newTag,
                 sourceWeight = com.yinyue.domain.match.PriorityScorer.audioSourceWeight(l.platform) {
                     SourceRegistry.get(it) != null
                 },
@@ -421,12 +518,11 @@ class SearchDispatcher private constructor(private val context: Context) {
             }
         }
         if (fixed > 0) {
-            android.util.Log.i("YY-DL", "实体 $musicId 修正 $fixed 条链接（演唱者/音质/优先级分）")
+            android.util.Log.i("YY-DL", "实体 $musicId 修正 $fixed 条链接（演唱者/音质/原唱标记/优先级分）")
             links = db.audioLinkDao().listByMusicOrdered(musicId)
         }
         // 链接很少时无需计算（≤ 翻唱上限则一定没有可裁的）
         if (links.size <= com.yinyue.domain.match.LinkCaps.MAX_COVER_LINKS) return
-        val entityKey = com.yinyue.domain.normalize.NameCleaner.coreKey(entityArtistName)
         val votes = com.yinyue.domain.match.OriginalityVoter.tally(
             links.map {
                 com.yinyue.domain.match.OriginalityVoter.Vote(
@@ -438,6 +534,11 @@ class SearchDispatcher private constructor(private val context: Context) {
         if (!com.yinyue.domain.match.OriginalityVoter.hasTrustedOriginal(votes)) return
         val mainstream = votes.maxByOrNull { it.value }?.key ?: return
         if (mainstream.isBlank()) return
+        // 2026-11-02 修正：主流歌手必须与实体歌手一致才裁剪。投票"跨平台 ≥2"只说明
+        // 该歌手在多个平台出现，未必是原唱——搜索组把同名翻唱并入实体后，翻唱者常
+        // 跨平台出现 2+ 次。旧实现直接以投票主流为"原唱基准"裁剪，把真原唱裁掉
+        // （用户报告"试了几首都不对，都不是原唱"）。实体歌手才是权威基准。
+        if (mainstream != entityKey) return
         val keep = com.yinyue.domain.match.LinkCaps.keep(
             items = links.map {
                 com.yinyue.domain.match.LinkCaps.Item(
