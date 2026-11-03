@@ -22,6 +22,8 @@ object SourceOrdering {
         compareByDescending<AudioLink> { platformPriority[it.platform] ?: Int.MIN_VALUE }
             .thenByDescending { PriorityScorer.sourceTier(isManual(it), localFileExists(it)) }
             .thenByDescending { it.priorityScore }
+            // 完整原唱 > 短版原唱（剪辑/试听片段）：同分时完整版优先；短版仍高于翻唱（priorityScore 更高）
+            .thenByDescending { !PriorityScorer.isShortOriginal(it.originTag, it.durationMs) }
             .thenByDescending { it.scriptPriority }
             .thenBy { it.responseTimeMs ?: Long.MAX_VALUE }
             .thenBy { it.id },

@@ -37,6 +37,8 @@ data class AudioLink(
     val bitrate: Int? = null,
     val qualityLevel: Int = 1,
     val originTag: Int = -1,               // 原唱=1 / 翻唱=0 / 未知=-1（优先级打分依据）
+    /** song duration used by original/cover ordering: short origin clips rank lowest */
+    val durationMs: Long? = null,
     val priorityScore: Int = 0,            // 冗余排序分（PriorityScorer 计算）
     val scriptPriority: Int = 0,
     val responseTimeMs: Long? = null,

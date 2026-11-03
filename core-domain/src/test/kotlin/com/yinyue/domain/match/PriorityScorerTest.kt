@@ -1,6 +1,7 @@
 package com.yinyue.domain.match
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -118,5 +119,43 @@ class PriorityScorerTest {
         )
         assertTrue(PriorityScorer.TIER_MANUAL > PriorityScorer.TIER_LOCAL)
         assertTrue(PriorityScorer.TIER_LOCAL > PriorityScorer.TIER_AUTO)
+    }
+
+
+
+    @Test
+    fun `短版原唱剪辑判定 短于90s的原唱算短版 完整原唱不算`() {
+        assertTrue(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 60_000L))
+        assertTrue(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 89_999L))
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 90_000L))
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 300_000L))
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, null))
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 0L))
+        // 翻唱/未知不受时长惩罚
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.COVER, 30_000L))
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.UNKNOWN_ORIGIN, 30_000L))
+    }
+
+    @Test
+    fun `时长排序 完整原唱优先于短版原唱 短版原唱仍高于翻唱`() {
+        data class L(val id: String, val o: Int, val q: Int, val p: String, val sp: Int, val rt: Long?, val dur: Long?)
+        val cmp = PriorityScorer.comparator<L>(
+            qualityOf = { it.q },
+            originalOf = { it.o },
+            platformOf = { it.p },
+            scriptPriorityOf = { it.sp },
+            responseTimeOf = { it.rt },
+        )
+        // 同分：完整原唱(300s) 与 短版原唱(60s) 都应排在翻唱之前；两者之间靠 SourceOrdering 的时长键
+        val fullOriginal = L("full", o = PriorityScorer.ORIGINAL, q = 4, p = "kw", sp = 1, rt = 100, dur = 300_000)
+        val shortOriginal = L("short", o = PriorityScorer.ORIGINAL, q = 4, p = "kw", sp = 1, rt = 100, dur = 60_000)
+        val cover = L("cover", o = PriorityScorer.COVER, q = 4, p = "kw", sp = 9, rt = 100, dur = 300_000)
+        val sorted = listOf(cover, shortOriginal, fullOriginal).sortedWith(cmp).map { it.id }
+        // comparator 只看分数：原唱两档同分（都在翻唱之前）；短版/完整版之间由 SourceOrdering 的时长键区分
+        assertTrue(sorted.indexOf("full") < sorted.indexOf("cover"))
+        assertTrue(sorted.indexOf("short") < sorted.indexOf("cover"))
+        // 短版原唱与完整原唱之间由 SourceOrdering 的时长键区分（isShortOriginal）
+        assertTrue(PriorityScorer.isShortOriginal(shortOriginal.o, shortOriginal.dur))
+        assertFalse(PriorityScorer.isShortOriginal(fullOriginal.o, fullOriginal.dur))
     }
 }

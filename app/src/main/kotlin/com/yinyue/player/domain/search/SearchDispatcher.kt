@@ -341,6 +341,7 @@ class SearchDispatcher private constructor(private val context: Context) {
                         remoteTrackId = t.remoteTrackId,
                         artistKey = com.yinyue.domain.normalize.NameCleaner.coreKey(t.artistName),
                         qualityLevel = t.bestQuality.level,
+                        durationMs = t.durationMs,
                         musicInfoJson = t.toOldMusicInfoJson("").toString(), // 起播取链不再补搜
                         originTag = originTag,
                         priorityScore = com.yinyue.domain.match.PriorityScorer.score(
@@ -608,6 +609,7 @@ class SearchDispatcher private constructor(private val context: Context) {
                         platform = t.platform,
                         remoteTrackId = t.remoteTrackId,
                         qualityLevel = t.bestQuality.level,
+                        durationMs = t.durationMs,
                         musicInfoJson = t.toOldMusicInfoJson("").toString(), // 起播取链不再补搜
                         originTag = com.yinyue.domain.match.OriginalityVoter.tagOf(
                             com.yinyue.domain.normalize.NameCleaner.coreKey(t.artistName), artistVotes,

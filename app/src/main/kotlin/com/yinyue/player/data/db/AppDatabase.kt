@@ -36,7 +36,7 @@ import com.yinyue.player.data.db.entity.UserScriptEntity
         PlayRecord::class,
         SearchHistory::class,
     ],
-    version = 5, // v4: artistKey；v5: musicInfoJson + 锁定直链四列（起播不再补搜/取链）
+    version = 6, // v4: artistKey；v5: musicInfoJson + 锁定直链四列（起播不再补搜/取链）
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -87,6 +87,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v5 -> v6: audio_link 增加 durationMs（原唱/翻唱排序：短版剪辑原唱优先级最低） */
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE audio_link ADD COLUMN durationMs INTEGER")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -99,7 +106,7 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                     // v3：user_script 三列；v4：audio_link.artistKey；v5：audio_link 元数据+锁定直链。
                     // 必须走真迁移——重建会连"用户导入的脚本 / 歌单 / 实体"一起清掉
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration() // 兜底：未覆盖的变更才重建（缓存可重下）
                     .build().also { instance = it }
             }

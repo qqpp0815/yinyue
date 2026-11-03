@@ -2,9 +2,9 @@
 
 ## 当前版本
 
-- 源码版本：`v0.13.51`
-- `versionCode`：`89`
-- 最新调试包：`app/build/outputs/apk/debug/YinYue-v0.13.51.apk`
+- 源码版本：`v0.13.52`
+- `versionCode`：`90`
+- 最新调试包：`app/build/outputs/apk/debug/YinYue-v0.13.52.apk`
 
 ## 洛雪端到端状态
 
@@ -48,10 +48,14 @@
 26. **音源导入/检测提速**：`connectTest` 复用已加载引擎；`ScriptHealthChecker` 改回并发 2；大脚本 500KB 上限防 CursorWindow 崩溃；同名音源去重。
 27. **图标更换**：新增自适应图标（渐变紫背景 + 白色音符），解决默认图标丑。
 
+28. **剪辑原唱时长排序（2026-11-03）**：`AudioLink` 新增 `durationMs`（DB v5→v6 迁移）；`PriorityScorer.isShortOriginal` 把短于 90s 的"原唱剪辑/试听版"识别出来，`SourceOrdering` 排序键插入"完整原唱 > 短版原唱"，短版仍高于翻唱；建链时写入 `t.durationMs`，取链时用 rawCache/补搜回填旧数据。
+29. **B 站兜底误触发修复（2026-11-03）**：兜底门禁收紧——`attemptedAny>0` 不再绕过门禁，只有慢轮真实跑满 2 轮仍无可播才允许 B 站兜底；`attemptedAny` 语义改为"真正尝试起播"（移到 `playResolved` 内部）；慢轮 `resolveAllPlayable` 探测超时不再丢源（超时交给上层起播验证），弱网/首包慢不再误判失效。
+30. 版本号更新为 `0.13.52 / 90`。
+
 ## 当前验证
 
 - 全量单测 `:core-domain:test :core-script:test :app:testDebugUnitTest` BUILD SUCCESSFUL。
-- `:app:assembleDebug` 成功，`YinYue-v0.13.51.apk` 生成。
+- `:app:assembleDebug` 成功，`YinYue-v0.13.52.apk` 生成。
 - 模拟器启动无闪退，健康检测 4ms 完成（复用已加载引擎）。
 - 数据库验证：`musicId=1`（晴天/周杰伦）链接 `priorityScore=141` 原唱排前、`41` 翻唱排后。
 - 搜索 UI 验证：《勇气》搜索结果显示"原唱"标签。

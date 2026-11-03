@@ -476,6 +476,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             startPos: Long,
             deadlineAt: Long,
         ): Boolean {
+            attemptedAny = 1
             MusicCache.registerKey(musicId, resolved.url)
             val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs, music.coverUrl)
             if (startPos > 0) PlayerController.seekTo(startPos)
@@ -559,7 +560,6 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         val tried = HashSet<Long>()
         if (winner != null) {
             tried.add(winner.link.id)
-            attemptedAny = 1
             _nowPlaying.value = _nowPlaying.value.copy(switching = true)
             if (playResolved(winner.link, winner.resolved, startPosition, deadlineAt)) return
             // 起播失败 ≠ 音源失效：只丢掉这条（可能已过期的）锁定直链，让下轮重新取链；
@@ -595,7 +595,6 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                     val link = attempt.link
                     val resolved = attempt.resolved
                     tried.add(link.id)
-                    attemptedAny = 1
                     _nowPlaying.value = _nowPlaying.value.copy(switching = true)
                     if (playResolved(link, resolved, startPosition, deadlineAt)) {
                         android.util.Log.i("YY-SPEED", "慢速补试成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
@@ -614,7 +613,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 跳切防误触交给 requestEpoch：同一首歌内快速操作只保留最后一次请求；
         // 换歌时旧歌的失败分支本身不会再进入当前播放状态。
         val canFallback =
-            !autoSwitch || !hasScript || attemptedAny > 0 || slowRoundsRun >= MIN_FALLBACK_ROUNDS
+            !autoSwitch || !hasScript || slowRoundsRun >= MIN_FALLBACK_ROUNDS
         if (canFallback) {
             if (runCatching { playMvAudioFallback(music, startPosition) }.getOrDefault(false)) {
                 autoSkipFailCount = 0

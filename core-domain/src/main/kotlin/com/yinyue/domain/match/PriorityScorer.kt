@@ -69,6 +69,15 @@ object PriorityScorer {
         (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight(platform)
 
     /** 打分（显式权重版，新增平台经注册表判定时用） */
+
+    /** 时长阈值：短于该值视为"剪辑/试听片段"，不参与完整原唱竞争 */
+    const val SHORT_ORIGIN_MS = 90_000L
+
+    /** 是否"短版原唱"：被标原唱但时长 < 90s 的剪辑/试听版本——优先级最低 */
+    fun isShortOriginal(isOriginal: Int, durationMs: Long?): Boolean =
+        isOriginal > 0 && durationMs != null && durationMs > 0 && durationMs < SHORT_ORIGIN_MS
+
+
     fun score(qualityLevel: Int, isOriginal: Int, sourceWeight: Int): Int =
         (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight
 

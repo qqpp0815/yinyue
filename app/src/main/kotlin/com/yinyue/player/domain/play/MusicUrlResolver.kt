@@ -241,8 +241,11 @@ class MusicUrlResolver private constructor(private val context: Context) {
                     async {
                         try {
                             val resolved = runCatching { resolve(link, music) }.getOrNull() ?: return@async
+                            val probeStartedAt = System.currentTimeMillis()
                             val ok = probeAlive(resolved.url)
-                            if (ok) {
+                            val probeCost = System.currentTimeMillis() - probeStartedAt
+                            // 探测超时不算失效（弱网/首包慢）：交给上层起播阶段验证，避免可播源被误丢
+                            if (ok || probeCost >= PROBE_WAIT_MS) {
                                 winners.add(link to resolved)
                             } else if (hasFreshLock(link)) {
                                 runCatching { SourceHealth.clearLock(context, link.id) }
@@ -273,6 +276,9 @@ class MusicUrlResolver private constructor(private val context: Context) {
         link.musicInfoJson?.takeIf { it.isNotBlank() }?.let { return it }
         val raw = rawCache[link.platform]?.get(link.remoteTrackId)
         if (raw != null) {
+            if (link.durationMs == null && raw.durationMs != null) {
+                runCatching { db.audioLinkDao().updateDuration(link.id, raw.durationMs) }
+            }
             val version = scripts.firstOrNull { it.id == link.resolvedScriptId }?.version
                 ?: scripts.firstOrNull()?.version
                 ?: ""
@@ -292,6 +298,9 @@ class MusicUrlResolver private constructor(private val context: Context) {
                     ?: page.list.firstOrNull()
                 match?.let {
                     cacheRaw(it)
+                    if (link.durationMs == null && it.durationMs != null) {
+                        runCatching { db.audioLinkDao().updateDuration(link.id, it.durationMs) }
+                    }
                     it.toOldMusicInfoJson("").toString()
                 }
             } catch (_: Exception) {

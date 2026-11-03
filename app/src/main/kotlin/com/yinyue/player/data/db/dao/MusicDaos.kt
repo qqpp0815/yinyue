@@ -124,6 +124,10 @@ interface AudioLinkDao {
     suspend fun updateQualityLevel(id: Long, level: Int)
 
     /** 重算优先级分（公式改为"原唱×100 + 音质×10 + 权重"后，旧数据需要刷新） */
+    /** 回填歌曲时长（原唱/翻唱排序用：短版剪辑原唱优先级最低） */
+    @Query("UPDATE audio_link SET durationMs = :duration WHERE id = :id")
+    suspend fun updateDuration(id: Long, duration: Long)
+
     @Query("UPDATE audio_link SET priorityScore = :score WHERE id = :id")
     suspend fun updatePriorityScore(id: Long, score: Int)
 
