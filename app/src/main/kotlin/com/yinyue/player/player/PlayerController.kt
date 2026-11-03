@@ -309,6 +309,18 @@ object PlayerController {
         onPrevious?.invoke()
     }
 
+    fun seekForwardMs(ms: Long = 10_000L) = onMain {
+        val c = controller ?: return@onMain
+        val target = (c.currentPosition + ms.coerceAtLeast(1_000L))
+            .coerceAtMost(if (c.duration > 0) c.duration else Long.MAX_VALUE)
+        c.seekTo(target)
+    }
+
+    fun seekBackMs(ms: Long = 10_000L) = onMain {
+        val c = controller ?: return@onMain
+        c.seekTo((c.currentPosition - ms.coerceAtLeast(1_000L)).coerceAtLeast(0))
+    }
+
     fun cycleRepeatMode() = onMain {
         val c = controller ?: return@onMain
         c.repeatMode = when (c.repeatMode) {

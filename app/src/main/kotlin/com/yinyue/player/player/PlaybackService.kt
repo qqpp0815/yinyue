@@ -228,6 +228,12 @@ class QueueAwarePlayer(
     override fun seekToPrevious() { coordinator.previousTrack() }
     override fun seekToNextMediaItem() { coordinator.nextTrack() }
     override fun seekToPreviousMediaItem() { coordinator.previousTrack() }
+    override fun seekForward() { com.yinyue.player.player.PlayerController.seekForwardMs() }
+    override fun seekBack() { com.yinyue.player.player.PlayerController.seekBackMs() }
+    override fun setRepeatMode(repeatMode: Int) { coordinator.cyclePlayMode() }
+    override fun setShuffleModeEnabled(enabled: Boolean) {
+        coordinator.setPlayMode(if (enabled) com.yinyue.domain.play.PlayMode.RANDOM else com.yinyue.domain.play.PlayMode.LIST_LOOP)
+    }
     override fun hasNextMediaItem(): Boolean = queue.items.value.size > 1
     override fun hasPreviousMediaItem(): Boolean = queue.items.value.size > 1
 
@@ -240,6 +246,10 @@ class QueueAwarePlayer(
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
             Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
             Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+            Player.COMMAND_SEEK_FORWARD,
+            Player.COMMAND_SEEK_BACK,
+            Player.COMMAND_SET_REPEAT_MODE,
+            Player.COMMAND_SET_SHUFFLE_MODE,
             -> queue.items.value.isNotEmpty()
             else -> false
         }
@@ -252,6 +262,10 @@ class QueueAwarePlayer(
             .addIf(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, queue.items.value.isNotEmpty())
             .addIf(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM, queue.items.value.isNotEmpty())
             .addIf(Player.COMMAND_SEEK_TO_MEDIA_ITEM, queue.items.value.isNotEmpty())
+            .addIf(Player.COMMAND_SEEK_FORWARD, queue.items.value.isNotEmpty())
+            .addIf(Player.COMMAND_SEEK_BACK, queue.items.value.isNotEmpty())
+            .addIf(Player.COMMAND_SET_REPEAT_MODE, queue.items.value.isNotEmpty())
+            .addIf(Player.COMMAND_SET_SHUFFLE_MODE, queue.items.value.isNotEmpty())
             .build()
 
     // ── ② timeline 保持 delegate 真实单窗口（v0.13.46/47 教训，2026-11-01）──

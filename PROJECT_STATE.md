@@ -2,9 +2,9 @@
 
 ## 当前版本
 
-- 源码版本：`v0.13.53`
-- `versionCode`：`91`
-- 最新调试包：`app/build/outputs/apk/debug/YinYue-v0.13.53.apk`
+- 源码版本：`v0.13.54`
+- `versionCode`：`92`
+- 最新调试包：`app/build/outputs/apk/debug/YinYue-v0.13.54.apk`
 
 ## 洛雪端到端状态
 
@@ -56,10 +56,13 @@
 32. **切歌兜底复核收紧（2026-11-03）**：B 站兜底必须真实跑满 2 轮慢轮且无可用源；慢轮探测超时不再直接丢源，交给起播阶段验证，减少弱网误判。
 33. 版本号更新为 `0.13.53 / 91`。
 
+34. **车机按键扩展（2026-11-03）**：MediaSession 播放器显式暴露 ±10s 快进/快退、循环模式与随机模式命令；±10s 转发到 `PlayerController.seekForwardMs/seekBackMs`，循环/随机命令走应用侧播放模式（列表/单曲循环/随机），避免伪造多窗口 timeline。
+35. 版本号更新为 `0.13.54 / 92`。
+
 ## 当前验证
 
 - 全量单测 `:core-domain:test :core-script:test :app:testDebugUnitTest` BUILD SUCCESSFUL。
-- `:app:assembleDebug` 成功，`YinYue-v0.13.53.apk` 生成。
+- `:app:assembleDebug` 成功，`YinYue-v0.13.54.apk` 生成。
 - 模拟器启动无闪退，健康检测 4ms 完成（复用已加载引擎）。
 - 数据库验证：`musicId=1`（晴天/周杰伦）链接 `priorityScore=141` 原唱排前、`41` 翻唱排后。
 - 搜索 UI 验证：《勇气》搜索结果显示"原唱"标签。
