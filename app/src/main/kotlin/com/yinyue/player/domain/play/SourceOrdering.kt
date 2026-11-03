@@ -18,17 +18,23 @@ object SourceOrdering {
         links: List<AudioLink>,
         platformPriority: Map<String, Int>,
         localFileExists: (AudioLink) -> Boolean,
-    ): List<AudioLink> = links.sortedWith(
-        compareByDescending<AudioLink> { platformPriority[it.platform] ?: Int.MIN_VALUE }
-            .thenByDescending { PriorityScorer.sourceTier(isManual(it), localFileExists(it)) }
-            .thenByDescending { it.priorityScore }
-            // 完整原唱 > 短版原唱（剪辑/试听片段）：同分时完整版优先；短版仍高于翻唱（priorityScore 更高）
-            .thenByDescending { !PriorityScorer.isShortOriginal(it.originTag, it.durationMs) }
-            .thenByDescending { it.scriptPriority }
-            .thenBy { it.responseTimeMs ?: Long.MAX_VALUE }
-            .thenBy { it.id },
-    )
+    ): List<AudioLink> {
+        // 组内"完整原唱参考时长"：取原唱链接中的最长时长；无原唱时长时退化为全部链接最长
+        val referenceMs = links.filter { it.originTag > 0 }.mapNotNull { it.durationMs }.maxOrNull()
+            ?: links.mapNotNull { it.durationMs }.maxOrNull()
+        return links.sortedWith(
+            compareByDescending<AudioLink> { platformPriority[it.platform] ?: Int.MIN_VALUE }
+                .thenByDescending { PriorityScorer.sourceTier(isManual(it), localFileExists(it)) }
+                // origin tier: original links above cover/unknown
+                .thenByDescending { if (it.originTag > 0) 1 else 0 }
+                // within origin tier: full-length version above short clip (clip ranks lowest among originals)
+                .thenByDescending { !PriorityScorer.isShortOriginal(it.originTag, it.durationMs, referenceMs) }
+                .thenByDescending { it.priorityScore }
+                .thenByDescending { it.scriptPriority }
+                .thenBy { it.responseTimeMs ?: Long.MAX_VALUE }
+                .thenBy { it.id },
+        )
+    }
 
-    /** 手动导入（兜底）链接：platform=local（用户手动指定的文件/链接） */
     fun isManual(link: AudioLink): Boolean = link.platform == "local"
 }

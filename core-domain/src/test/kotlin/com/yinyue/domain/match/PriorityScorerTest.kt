@@ -124,16 +124,31 @@ class PriorityScorerTest {
 
 
     @Test
-    fun `短版原唱剪辑判定 短于90s的原唱算短版 完整原唱不算`() {
+    fun `short original clip detection - absolute and relative`() {
+        // absolute: shorter than 90s always short
         assertTrue(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 60_000L))
         assertTrue(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 89_999L))
+        // absolute boundary: 90s exactly is not short
         assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 90_000L))
+        // without reference, long durations are treated as full
         assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 300_000L))
+        // missing / zero / non-original are never short
         assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, null))
         assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 0L))
-        // 翻唱/未知不受时长惩罚
         assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.COVER, 30_000L))
         assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.UNKNOWN_ORIGIN, 30_000L))
+    }
+
+    @Test
+    fun `relative short original - clip longer than 90s but clearly shorter than full version`() {
+        // hongzhaoyuan scene: full ~202s (3:22), clip 173s (2:53) -> diff 29s, ratio 85.6% -> short
+        assertTrue(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 173_000L, 202_000L))
+        // small diff is not short (Live vs studio variance)
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 190_000L, 202_000L))
+        // longer than reference is full
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 205_000L, 202_000L))
+        // null reference -> not short (fallback to absolute rule only)
+        assertFalse(PriorityScorer.isShortOriginal(PriorityScorer.ORIGINAL, 173_000L, null))
     }
 
     @Test
@@ -155,7 +170,7 @@ class PriorityScorerTest {
         assertTrue(sorted.indexOf("full") < sorted.indexOf("cover"))
         assertTrue(sorted.indexOf("short") < sorted.indexOf("cover"))
         // 短版原唱与完整原唱之间由 SourceOrdering 的时长键区分（isShortOriginal）
-        assertTrue(PriorityScorer.isShortOriginal(shortOriginal.o, shortOriginal.dur))
-        assertFalse(PriorityScorer.isShortOriginal(fullOriginal.o, fullOriginal.dur))
+        assertTrue(PriorityScorer.isShortOriginal(shortOriginal.o, shortOriginal.dur, 300_000L))
+        assertFalse(PriorityScorer.isShortOriginal(fullOriginal.o, fullOriginal.dur, 300_000L))
     }
 }

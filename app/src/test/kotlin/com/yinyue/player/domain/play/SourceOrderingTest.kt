@@ -17,6 +17,8 @@ class SourceOrderingTest {
         scriptPriority: Int = 0,
         localPath: String? = null,
         responseMs: Long? = 100,
+        originTag: Int = -1,
+        durationMs: Long? = null,
     ) = AudioLink(
         id = id,
         musicId = 1,
@@ -27,6 +29,8 @@ class SourceOrderingTest {
         scriptPriority = scriptPriority,
         responseTimeMs = responseMs,
         localPath = localPath,
+        originTag = originTag,
+        durationMs = durationMs,
     )
 
     private val noLocal: (AudioLink) -> Boolean = { false }
@@ -70,5 +74,29 @@ class SourceOrderingTest {
         )
         val ordered = SourceOrdering.ordered(links, mapOf("kw" to 1), noLocal)
         assertEquals(listOf(2L, 3L, 1L), ordered.map { it.id })
+    }
+
+
+    @Test
+    fun `full original ranks above short clip and cover regardless of quality`() {
+        // 完整原唱 320K（score 131）必须排在剪辑原唱无损（score 141）之前
+        val links = listOf(
+            link(1, "kw", score = 141, originTag = 1, durationMs = 173_000), // clip
+            link(2, "kg", score = 131, originTag = 1, durationMs = 202_000), // full
+            link(3, "mg", score = 41, originTag = 0, durationMs = 202_000),  // cover
+        )
+        val ordered = SourceOrdering.ordered(links, mapOf("kw" to 1, "kg" to 1, "mg" to 1), noLocal)
+        assertEquals(listOf(2L, 1L, 3L), ordered.map { it.id })
+    }
+
+    @Test
+    fun `clip only is not demoted without a longer original reference`() {
+        // 组内只有一条原唱（无更长参考）时不应武断降级；翻唱仍排后
+        val links = listOf(
+            link(1, "kw", score = 121, originTag = 1, durationMs = 80_000),
+            link(2, "kg", score = 41, originTag = 0, durationMs = 202_000),
+        )
+        val ordered = SourceOrdering.ordered(links, mapOf("kw" to 1, "kg" to 1), noLocal)
+        assertEquals(listOf(1L, 2L), ordered.map { it.id })
     }
 }

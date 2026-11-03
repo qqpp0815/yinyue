@@ -70,13 +70,29 @@ object PriorityScorer {
 
     /** 打分（显式权重版，新增平台经注册表判定时用） */
 
-    /** 时长阈值：短于该值视为"剪辑/试听片段"，不参与完整原唱竞争 */
+    /** 绝对阈值：短于该值一律视为"剪辑/试听片段"（防平台元数据缺失） */
     const val SHORT_ORIGIN_MS = 90_000L
 
-    /** 是否"短版原唱"：被标原唱但时长 < 90s 的剪辑/试听版本——优先级最低 */
-    fun isShortOriginal(isOriginal: Int, durationMs: Long?): Boolean =
-        isOriginal > 0 && durationMs != null && durationMs > 0 && durationMs < SHORT_ORIGIN_MS
+    /** 相对判定参数：与组内完整原唱参考时长的最小差值 / 最大比例 */
+    const val SHORT_ORIGIN_MIN_DIFF_MS = 20_000L
+    const val SHORT_ORIGIN_MAX_RATIO = 90L
 
+    /**
+     * 是否"短版原唱"（剪辑/试听片段）：被标原唱但时长明显短于组内完整版参考。
+     * - 时长缺失/非正数/非原唱 → false
+     * - 短于绝对阈值 90s → true
+     * - 相对判断：duration 比 reference 短至少 20s 且不足参考的 90% → true
+     */
+    fun isShortOriginal(isOriginal: Int, durationMs: Long?, referenceMs: Long? = null): Boolean {
+        if (isOriginal <= 0) return false
+        val dur = durationMs ?: return false
+        if (dur <= 0) return false
+        if (dur < SHORT_ORIGIN_MS) return true
+        val ref = referenceMs ?: return false
+        if (ref <= 0) return false
+        if (dur >= ref) return false
+        return (ref - dur) >= SHORT_ORIGIN_MIN_DIFF_MS && dur * 100 < ref * SHORT_ORIGIN_MAX_RATIO
+    }
 
     fun score(qualityLevel: Int, isOriginal: Int, sourceWeight: Int): Int =
         (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight
