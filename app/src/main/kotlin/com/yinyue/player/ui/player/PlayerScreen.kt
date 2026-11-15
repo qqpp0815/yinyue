@@ -254,7 +254,13 @@ fun PlayerScreen(onBack: () -> Unit) {
             }
 
             // 进度拖动状态：只在拖动期间变化（不随播放位置刷新），因此提升到播放页也不会引起重组风暴
-            val displayDuration = now.durationMs?.takeIf { it > 0 } ?: playerState.durationMs
+            // 时长基准（2026-11-15 修正）：实际流时长（ExoPlayer duration）优先——
+            // B站音轨/兜底流的实际时长与平台元数据声明不符（流 239s vs 声明 254s），
+            // 按声明画进度条会让"seek 后半段"落在实际流末尾之外 → 立即 EOF 切歌/重播跳 0 秒。
+            // 实际时长未知（UNSET/极小）时才回退声明时长。
+            val displayDuration = playerState.durationMs.takeIf { it > 1_000 }
+                ?: now.durationMs?.takeIf { it > 0 }
+                ?: 0L
             var dragging by remember { mutableStateOf(false) }
             var dragMs by remember { mutableFloatStateOf(0f) }
 
@@ -268,7 +274,7 @@ fun PlayerScreen(onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().weight(0.33f),
             )
 
-            // 进度条（时长基准：平台元数据优先，ExoPlayer 读出的分片时长常不准）
+            // 进度条（时长基准见上方 displayDuration：实际流时长优先）
             PlayerProgressBar(
                 durationMs = displayDuration,
                 dragging = { dragging },
