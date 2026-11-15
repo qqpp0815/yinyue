@@ -189,7 +189,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 if (mid.musicId <= 0L) return@collect          // MV 线有自己的恢复路径
                 if (mid.exhausted) return@collect              // 起播链失败分支已在处理
                 if (err.epoch != PlayerController.lastStartEpoch) return@collect // 旧纪元错误
-                if (midPlaybackRetryCount >= 2) return@collect
+                // 重试耗尽（2026-11-15 用户报告"第一首歌 seek 后半段直接暂停"）：
+                // 旧版重试用尽后播放器停在 IDLE 无人恢复 = 用户看到"暂停"。
+                // 播放中断且 2 次断点重试都没救回来 = 该曲已无法继续播 → 自动下一首。
+                if (midPlaybackRetryCount >= 2) {
+                    android.util.Log.i("YY-END", "播放中断且重试已耗尽，「${mid.songName}」自动下一首")
+                    nextTrack(fromUser = false)
+                    return@collect
+                }
                 midPlaybackRetryCount++
                 val resumePos = PlayerController.position.value
                     .coerceIn(0L, (mid.durationMs ?: 0L).takeIf { it > 0L } ?: Long.MAX_VALUE)
@@ -338,16 +345,25 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private suspend fun onTrackEnded() {
         val mv = currentMv
         if (currentMusicId == 0L && mv == null) return
+        // 决策日志（2026-11-15 定位循环续播）：ENDED 后每个分支的走向必须可见
+        android.util.Log.i(
+            "YY-END",
+            "ENDED pos=${PlayerController.position.value} buffered=${PlayerController.state.value.bufferedPositionMs} " +
+                "dur=${PlayerController.state.value.durationMs} mode=$playMode prematureEndCount=$prematureEndCount",
+        )
         // 断流型提前结束防护（用户报告"部分音乐一半就下一首"，0.13.44 修掉时长裁剪后仍现——
         // CDN 把流截断 → 播放器读到 EOF → ENDED，被当成自然播完）。自然播完时 endedPos ≈ durationMs；
         // 明显提前（<92% 且丢 10s 以上）先同曲从断点续播（playInternal 带断点重竞速并 seek 到断点），
-        // 连续 3 次仍提前结束则放行走正常切歌，避免死循环。NONE 模式不介入；MV 线有自己的重播逻辑。
+        // 续播 1 次（换直链+清坏缓存）仍提前结束则放行走正常切歌，避免死循环与"重复播放"感知。NONE 模式不介入；MV 线有自己的重播逻辑。
         if (mv == null && currentMusicId != 0L && playMode != PlayMode.NONE) {
             val endedPos = PlayerController.position.value
             val actualDur = PlayerController.state.value.durationMs
             val declaredDur = _nowPlaying.value.durationMs ?: 0L
             val dur = if (actualDur > 0L) actualDur else declaredDur
-            if (prematureEndCount < 3 && dur > 30_000L && endedPos > 10_000L &&
+            // 上限 1 次（旧 3 次，2026-11-15 用户报告"自动播放一直重复播放同一首"）：
+            // 断流给一次"重新解析换直链+清坏缓存"的恢复机会，再断就自动下一首——
+            // 用户宁可听下一首，也不想反复卡在同一段。
+            if (prematureEndCount < 1 && dur > 30_000L && endedPos > 10_000L &&
                 endedPos < dur * 95 / 100 && dur - endedPos > 3_000L
             ) {
                 // 缓存截断自愈（2026-11-15 模拟器复现真机"seek 后半段自动切歌"）：
@@ -552,6 +568,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
      * 不当「死链」证据（弱网/证书/首包慢都可能刚好卡满预算）。
      */
     private suspend fun playInternal(musicId: Long, resumePositionMs: Long) {
+        // 入口日志（2026-11-15 定位循环续播）：每次起播的曲目/断点/来源必须可见
+        android.util.Log.i(
+            "YY-END",
+            "playInternal id=$musicId resume=$resumePositionMs caller=" +
+                Exception().stackTrace.take(4)
+                    .joinToString("<") { "${it.className.substringAfterLast('.').substringBefore('$')}.${it.methodName}" },
+        )
         currentMv = null
         val sameSong = currentMusicId == musicId
         if (!sameSong) {
@@ -575,11 +598,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         val deadlineAt = bootT0 + TOTAL_BOOT_BUDGET_MS
         val autoSwitch = SettingsRepository.get(context).autoSwitchSource()
 
-        val startPosition = when {
-            resumePositionMs > 0 -> resumePositionMs
-            sameSong -> PlayerController.position.value
-            else -> 0L
-        }
+        // startPosition 语义收紧（2026-11-15 用户实锤"快进进度条切到后段进入循环"）：
+        // 旧版 sameSong 时取 position.value——列表循环队列仅 1 首（或随机选中自己）时，
+        // ENDED 后 nextTrack 重播自己 → startPosition=位置残留（贴流末尾）→ 起播即 EOF
+        // → ENDED → 再重播再恢复残留 → 每 250ms 一轮无限循环；seek 前半段不触发 ENDED
+        // 所以"前面不会"。现在 resume=0 一律从头起播（暂停恢复走播放键 resume，
+        // 断点续播由调用方显式传位置），列表循环单首歌=正常从头重播。
+        val startPosition = resumePositionMs.coerceAtLeast(0L)
         if (!sameSong) {
             PlayerController.stopAndClear()
             // 换歌清掉"瞬时抖动重试"标记：抖动重试每个新曲只给一次，防死循环
@@ -639,20 +664,19 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         ): Boolean {
             attemptedAny = 1
             MusicCache.registerKey(musicId, resolved.url)
+            // playUrl 的 setMediaItem 已带 coverUrl（一次到位）。旧版在其后再
+            // replaceCurrentMediaItem——media3 replaceMediaItem 会**保留播放位置**：
+            // 同曲重播（resume=0 意图从头）时位置被拉回流末尾残留值 → 立即 EOF ENDED
+            // → 再重播 → 无限循环（用户 2026-11-15 报告"调进度后半段进入循环"）。
             val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs, music.coverUrl)
-            PlayerController.replaceCurrentMediaItem(
-                resolved.url,
-                music.songName,
-                music.artistName,
-                music.durationMs,
-                music.coverUrl,
-            )
             if (startPos > 0) PlayerController.seekTo(startPos)
             lastStartEpoch = epoch
             if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) return false
             autoSkipFailCount = 0
             jitterRetryUsed = false // 起播成功：抖动重试配额复位
-            midPlaybackRetryCount = 0
+            // 注意：midPlaybackRetryCount **不能**在这里清零（2026-11-15 用户报告"自动播放
+            // 一直重复播放同一首"）——播放中断→断点重试→"起播成功"→清零→播到尾部又中断
+            // →重试……计数永远 1 永不触顶 = 同曲无限循环。只在换歌时清零（上限才真实生效）。
             cancelFallbackProbe()
             recordPlayHistory(musicId)
             // 正在播放的缓存 key 纳入淘汰保护：read-through 写缓存进行中，
@@ -691,12 +715,6 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             }
             android.util.Log.i("YY-DL", "播放本地文件 uri=file://${localFile.absolutePath}")
             val epoch = PlayerController.playUrl(
-                "file://${localFile.absolutePath}",
-                music.songName,
-                music.artistName,
-                music.durationMs,
-            )
-            PlayerController.replaceCurrentMediaItem(
                 "file://${localFile.absolutePath}",
                 music.songName,
                 music.artistName,
@@ -1156,13 +1174,6 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 music.durationMs,
                 music.coverUrl,
             )
-            PlayerController.replaceCurrentMediaItem(
-                "file://${localAudio.absolutePath}",
-                music.songName,
-                music.artistName,
-                music.durationMs,
-                music.coverUrl,
-            )
             if (startPosition > 0) PlayerController.seekTo(startPosition)
             if (PlaybackStartWaiter.wait(epoch, 2_500L)) {
                 _nowPlaying.value = _nowPlaying.value.copy(
@@ -1183,13 +1194,6 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         android.util.Log.i("YY-SPEED", "B站兜底：直链成功 len=${info.audioUrl.length}")
         _nowPlaying.value = _nowPlaying.value.copy(switching = true)
         val epoch = PlayerController.playUrl(
-            info.audioUrl,
-            music.songName,
-            music.artistName,
-            null,
-            music.coverUrl,
-        )
-        PlayerController.replaceCurrentMediaItem(
             info.audioUrl,
             music.songName,
             music.artistName,

@@ -228,11 +228,18 @@ object PlayerController {
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
             )
             val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
-            if (c.mediaItemCount > 0) {
-                c.replaceMediaItem(c.currentMediaItemIndex, item)
-            } else {
-                c.setMediaItem(item)
-            }
+            // 统一 setMediaItem（本应用一次只挂一个 MediaItem）：
+            // 旧版"有 item 就 replaceMediaItem"——media3 replaceMediaItem 会**保留播放位置**
+            // 且 seekTo(0) 与其内部位置保留存在竞争（实测 seekTo(0) 被覆盖）：同曲重播被拉回
+            // 旧位置残留——seek 后半段 ENDED 后每 150ms 重播一轮无限循环（2026-11-15 用户
+            // 实锤"调进度后半段进入循环，前面不会"）。setMediaItem 干净重建、从头起播；
+            // 断点续播/切源续播的位置由调用方在 playUrl 之后显式 seekTo 覆盖。
+            c.setMediaItem(item)
+            // 显式归零（2026-11-15 实锤）：m4s（fMP4 无 duration 元数据）场景下
+            // setMediaItem 后播放器默认起播位置可能落在文件末尾（上轮播放残留）——
+            // 起播即 EOF → ENDED → 重播又恢复到末尾 → 无限循环。seekTo(0) 强制从头；
+            // 断点续播/切源续播的位置由调用方在 playUrl 之后显式 seekTo 覆盖。
+            c.seekTo(0)
             c.prepare()
             c.play()
         }
@@ -357,7 +364,16 @@ object PlayerController {
     private val seekHold = SeekHold()
 
     fun seekTo(positionMs: Long) {
-        val target = positionMs.coerceAtLeast(0)
+        // clamp 到流实际时长内（2026-11-15 用户报告"点 2 次进度复现循环"+"seek 后半段暂停"）：
+        // UI 进度条按声明时长（平台元数据 254s）画，实际流/本地文件只有 239s——
+        // seek 落在流末尾之外 → 播放器 clamp 后立即 EOF → ENDED → 续播链又 seek 同一
+        // hold 残留值 → 无限 ENDED 循环。clamp 后 seek 永不超界，循环根除。
+        val durMs = runCatching { controller?.duration?.takeIf { it > 0 } }.getOrNull()
+        val target = if (durMs != null) {
+            positionMs.coerceIn(0L, durMs - 300)
+        } else {
+            positionMs.coerceAtLeast(0)
+        }
         seekHold.onSeek(target, System.currentTimeMillis())
         _position.value = target // 乐观更新：松手瞬间进度条就停在目标位置
         android.util.Log.i("YY-SPEED", "seek → ${target}ms（本地乐观更新，等待播放器到位）")
