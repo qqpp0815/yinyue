@@ -193,8 +193,25 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 // 旧版重试用尽后播放器停在 IDLE 无人恢复 = 用户看到"暂停"。
                 // 播放中断且 2 次断点重试都没救回来 = 该曲已无法继续播 → 自动下一首。
                 if (midPlaybackRetryCount >= 2) {
-                    android.util.Log.i("YY-END", "播放中断且重试已耗尽，「${mid.songName}」自动下一首")
-                    nextTrack(fromUser = false)
+                    // 耗尽自动下一首必须走熔断（2026-11-15 次生 bug 实锤）：
+                    // 队列仅 1 首（或列表循环回自己）时 nextTrack → 重播自己 → 再失败
+                    // → 再 nextTrack → 无限循环。与起播失败路径共用 AutoSkipGuard 计数。
+                    if (AutoSkipGuard.shouldSkip(autoSkipFailCount, PlaybackQueue.items.value.size)) {
+                        autoSkipFailCount++
+                        android.util.Log.i(
+                            "YY-END",
+                            "播放中断且重试已耗尽，「${mid.songName}」自动下一首（连续第 $autoSkipFailCount 首）",
+                        )
+                        nextTrack(fromUser = false)
+                    } else {
+                        android.util.Log.i("YY-END", "播放中断且重试已耗尽，「${mid.songName}」熔断暂停")
+                        PlayerController.pauseKeepItem()
+                        _nowPlaying.value = mid.copy(
+                            switching = false,
+                            exhausted = true,
+                            exhaustedReason = "播放中断且恢复失败，点播放重试",
+                        )
+                    }
                     return@collect
                 }
                 midPlaybackRetryCount++

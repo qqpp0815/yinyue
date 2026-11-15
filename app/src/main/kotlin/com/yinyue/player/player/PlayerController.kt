@@ -228,18 +228,18 @@ object PlayerController {
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
             )
             val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
-            // 统一 setMediaItem（本应用一次只挂一个 MediaItem）：
-            // 旧版"有 item 就 replaceMediaItem"——media3 replaceMediaItem 会**保留播放位置**
-            // 且 seekTo(0) 与其内部位置保留存在竞争（实测 seekTo(0) 被覆盖）：同曲重播被拉回
-            // 旧位置残留——seek 后半段 ENDED 后每 150ms 重播一轮无限循环（2026-11-15 用户
-            // 实锤"调进度后半段进入循环，前面不会"）。setMediaItem 干净重建、从头起播；
-            // 断点续播/切源续播的位置由调用方在 playUrl 之后显式 seekTo 覆盖。
-            c.setMediaItem(item)
-            // 显式归零（2026-11-15 实锤）：m4s（fMP4 无 duration 元数据）场景下
-            // setMediaItem 后播放器默认起播位置可能落在文件末尾（上轮播放残留）——
-            // 起播即 EOF → ENDED → 重播又恢复到末尾 → 无限循环。seekTo(0) 强制从头；
-            // 断点续播/切源续播的位置由调用方在 playUrl 之后显式 seekTo 覆盖。
-            c.seekTo(0)
+            // replaceMediaItem 直换当前项（2026-11-15 回滚 setMediaItem 实验）：
+            // setMediaItem 会触发 PlaybackService 端队列同步的占位重建（blank 窗口），
+            // 与队列同步竞态产生"blank → 播空窗口 → 重触发起播"循环 + cross-song 错位。
+            // replaceMediaItem 透传不触发队列同步（车机 playlist 由 QueueAwarePlayer 的
+            // combine 队列收集维护，live URI 用 pendingLiveUri）。
+            // replaceMediaItem 保留播放位置——同曲重播/兜底重起必须归零：
+            if (c.mediaItemCount > 0) {
+                c.replaceMediaItem(c.currentMediaItemIndex, item)
+                c.seekTo(0)
+            } else {
+                c.setMediaItem(item)
+            }
             c.prepare()
             c.play()
         }

@@ -210,6 +210,17 @@ class QueueAwarePlayer(
     @Volatile
     private var queueSyncReleased = false
 
+    /**
+     * 最近一次 playUrl 设置的真实直链 URI（"live URI"的唯一权威，2026-11-15）。
+     * 旧实现：切歌时 syncPlaylistIncrementally 把 delegate 里**旧 live 项的 URI** 搬运给
+     * 新 target 项——playUrl(新歌直链) 的 setMediaItem 刚建立就被队列同步用**上一首的
+     * 直链**覆盖 → 播放器继续播上一首的流（用户实测"界面如愿、听到山水之间"）。
+     * 旧路径（replaceMediaItem 透传）不触发队列同步所以从未暴露；改为 setMediaItem
+     * （循环修复）后触发同步才暴露。live URI 一律以这里为准。
+     */
+    @Volatile
+    private var pendingLiveUri: String? = null
+
     init {
         CoroutineScope(Dispatchers.Main).launch {
             combine(queue.items, queue.currentIndex) { items, index ->
@@ -248,8 +259,15 @@ class QueueAwarePlayer(
     private val currentIndex: Int get() = currentMediaItemIndex
 
     override fun setMediaItem(mediaItem: MediaItem) {
+        // live URI 权威更新：playUrl 设置的真实直链，供队列同步搬运（不得用旧 live 项的 URI）
+        pendingLiveUri = liveUriOf(mediaItem)
         wrappedPlayer.setMediaItem(mediaItem)
-        syncDelegatePlaylist(CarPlaylistSync.mediaItems(queue.items.value), queue.currentIndex.value)
+        // 不在此处 syncDelegatePlaylist（2026-11-15 修"切歌播回上一首"）：
+        // wrappedPlayer 刚设置的直链 item 是权威状态；主动同步会与 wrappedPlayer 状态
+        // 竞争——sync 读到的应用队列快照（CarPlaylistSync 占位/数量）可能滞后，
+        // 全量重建会把刚设置的直链覆盖为 blank 占位 → blank 窗口 → play() 的
+        // blank 检测触发 playQueueItemAt → 新起播链 → 无限循环（用户实测 100% 复现）。
+        // 队列变化由 init 的 combine collect 触发同步（live URI 用 pendingLiveUri）。
     }
 
     override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {
@@ -337,7 +355,18 @@ class QueueAwarePlayer(
 
     private fun setDelegatePlaylist(items: List<MediaItem>, targetIndex: Int) {
         val delegate = wrappedPlayer
-        delegate.setMediaItems(items.map { if (liveUriOf(it) == null) placeholderItem(it) else it })
+        // 全量重建：targetIndex 项填 pendingLiveUri（playUrl 刚设置的真实直链），
+        // 其余占位——旧实现用 items 自带 URI（CarPlaylistSync 占位为空），
+        // 重建后全部空 URI，播放器播不了；更早的 live URI 搬运会把上一首直链带过来
+        delegate.setMediaItems(
+            items.mapIndexed { index, item ->
+                if (index == targetIndex && pendingLiveUri != null) {
+                    liveItem(item, pendingLiveUri!!)
+                } else {
+                    placeholderItem(item)
+                }
+            },
+        )
         delegate.seekTo(targetIndex.coerceIn(0, maxOf(0, items.lastIndex)), 0)
         syncState("set", items, targetIndex)
     }
@@ -348,7 +377,10 @@ class QueueAwarePlayer(
         oldLiveIndex: Int,
     ) {
         val delegate = wrappedPlayer
-        val liveUri = liveUriOf(delegate.getMediaItemAt(oldLiveIndex)).orEmpty()
+        // live URI 权威：playUrl 刚设置的直链（pendingLiveUri）；旧实现从旧 live 项读，
+        // 切歌时把上一首的直链搬运给新歌的占位项 → 播错流（2026-11-15 用户实测）
+        val liveUri = pendingLiveUri
+            ?: liveUriOf(delegate.getMediaItemAt(oldLiveIndex)).orEmpty()
         val liveIndex = targetIndex
         val desiredCount = items.size
         val currentCount = delegate.mediaItemCount
@@ -443,9 +475,16 @@ class QueueAwarePlayer(
     override fun play() {
         val currentUri = currentMediaItem?.localConfiguration?.uri?.toString()
         if (queue.items.value.isNotEmpty() && currentUri.isNullOrBlank()) {
-            android.util.Log.i("YY-CAR", "car play blank window index=${currentMediaItemIndex}")
-            coordinator.playQueueItemAt(currentMediaItemIndex)
-            return
+            // blank 窗口两种来源（2026-11-15）：
+            // ① 用户点了占位项（未起播过）→ 需要触发起播链；
+            // ② playUrl 已设置真实直链（pendingLiveUri 非空）→ 起播链进行中，blank 只是
+            //    队列同步的瞬态——此时再触发 playQueueItemAt 会形成
+            //    "blank → 起播链 → sync blank → blank → …" 无限循环（用户实测 100% 复现）。
+            if (pendingLiveUri == null) {
+                android.util.Log.i("YY-CAR", "car play blank window index=${currentMediaItemIndex}")
+                coordinator.playQueueItemAt(currentMediaItemIndex)
+                return
+            }
         }
         super.play()
     }
