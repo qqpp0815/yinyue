@@ -117,6 +117,15 @@ object MusicCache {
         ev.inUseKeys = ev.inUseKeys - url
     }
 
+    /**
+     * 删除单个缓存 key（播放中 FILE_NOT_FOUND 自愈：索引与文件系统不同步的坏 span，
+     * 重试前先删掉，走网络重取；预缓存坏流丢弃同样用它）。
+     */
+    fun evictKey(context: Context, url: String) {
+        if (url.isBlank()) return
+        runCatching { audioCache(context).removeResource(url) }
+    }
+
     fun clearAll(context: Context) {
         synchronized(this) {
             audioCache?.release()

@@ -13,8 +13,8 @@ android {
         applicationId = "com.yinyue.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 106
-        versionName = "0.13.67"
+        versionCode = 107
+        versionName = "0.13.68"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

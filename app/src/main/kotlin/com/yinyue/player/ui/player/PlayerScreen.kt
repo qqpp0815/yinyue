@@ -319,7 +319,9 @@ fun PlayerScreen(onBack: () -> Unit) {
                 }
                 // 切歌模式（唯一按钮）：列表循环 → 单曲循环 → 随机播放 → 顺序播放，图标随模式变化
                 IconButton(onClick = { coordinator.cyclePlayMode() }) {
-                    val mode = coordinator.currentPlayMode()
+                    // 订阅 StateFlow：点击切歌模式后图标立即重组（旧版读普通变量，
+                    // Compose 感知不到变化——用户报告"点击无反应，退出重进才更新"，2026-11-15）
+                    val mode by coordinator.currentPlayMode().collectAsState()
                     val modeIcon = when (mode) {
                         com.yinyue.domain.play.PlayMode.SINGLE_LOOP -> Icons.Filled.RepeatOne
                         com.yinyue.domain.play.PlayMode.RANDOM -> Icons.Filled.Shuffle

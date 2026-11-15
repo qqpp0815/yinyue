@@ -130,6 +130,15 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private var lastSwitchAtMs: Long = 0L
 
     /**
+     * 上上次用户切歌时刻：连切判定的锚点（rapidSwitching 传 prev 而不是 last）。
+     * 2026-11-15 冒烟发现：单次手势自己刷新 lastSwitchAtMs 后判定 0ms<3s 恒真——
+     * 单点一次「下一首」也会进连切（跳过慢轮），加重起播失败直接跳歌。
+     * 连切的本意是"短时间内多手势"：判定锚点必须是上上次手势。
+     */
+    @Volatile
+    private var prevSwitchAtMs: Long = 0L
+
+    /**
      * 正在播放的网络直链（CacheDataSource 的 key）：起播成功时 markPlaying 纳入
      * 淘汰保护，切歌/起播新链时 clearPlaying。本地文件（file://）不经过缓存，不标记。
      */
@@ -144,8 +153,15 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     @Volatile
     private var midPlaybackRetryCount: Int = 0
 
-    @Volatile
-    private var playMode: PlayMode = PlayMode.DEFAULT
+    /** 切歌模式：StateFlow 让播放页图标可重组订阅（2026-11-15 用户报告"点击切歌方式无反应，
+     *  退出重进才更新"——旧版是普通 @Volatile var，Compose 感知不到变化）。 */
+    private val _playMode = kotlinx.coroutines.flow.MutableStateFlow(PlayMode.DEFAULT)
+    val playModeFlow: kotlinx.coroutines.flow.StateFlow<PlayMode> = _playMode
+
+    /** 兼容既有内部读法（同步值语义不变） */
+    private var playMode: PlayMode
+        get() = _playMode.value
+        @kotlin.jvm.JvmName("assignPlayMode") set(v) { _playMode.value = v }
 
     @Volatile
     private var fallbackProbeJob: Job? = null
@@ -177,6 +193,16 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 midPlaybackRetryCount++
                 val resumePos = PlayerController.position.value
                     .coerceIn(0L, (mid.durationMs ?: 0L).takeIf { it > 0L } ?: Long.MAX_VALUE)
+                // 缓存损坏自愈（2026-11-15 模拟器复现真机"播到尾部 FILE_NOT_FOUND 空路径"）：
+                // SimpleCache 索引与文件系统不同步时，同一坏 span 每次断点重试都在同位置复现
+                // （重试只是从坏缓存再读一遍）——先删当前 URL 的缓存条目，重试走网络重取。
+                val curUrl = PlayerController.state.value.currentUrl
+                if (err.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND &&
+                    !curUrl.isNullOrBlank() && !curUrl.startsWith("file://")
+                ) {
+                    android.util.Log.w("YY-END", "FILE_NOT_FOUND：清除疑似损坏的缓存条目后重试 ${curUrl.take(80)}")
+                    runCatching { com.yinyue.player.player.cache.MusicCache.evictKey(context, curUrl) }
+                }
                 android.util.Log.w(
                     "YY-END",
                     "播放中错误 ${err.errorCode} @${resumePos / 1000}s，「${mid.songName}」断点重竞速（第 $midPlaybackRetryCount 次）",
@@ -249,7 +275,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         playMode = PlayMode.fromName(SettingsRepository.get(context).playMode())
     }
 
-    fun currentPlayMode(): PlayMode = playMode
+    fun currentPlayMode(): kotlinx.coroutines.flow.StateFlow<PlayMode> = playModeFlow
 
     fun setPlayMode(mode: PlayMode) {
         playMode = mode
@@ -272,7 +298,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
      *  autoSkip 链每跳都调 nextTrack 刷新 lastSwitchAtMs → 后续每跳全程"连切模式"
      *  （跳过慢轮+B站兜底）→ 坏流直接判死 → 连锁跳歌不止。 */
     fun nextTrack(fromUser: Boolean = true): Boolean {
-        if (fromUser) lastSwitchAtMs = System.currentTimeMillis()
+        if (fromUser) {
+            // 记录 prev->last：连切判定锚点是上上次手势（单次手势不自我激活连切）
+            prevSwitchAtMs = lastSwitchAtMs
+            lastSwitchAtMs = System.currentTimeMillis()
+        }
         val next = PlayModeLogic.nextIndex(
             PlaybackQueue.currentIndex.value,
             PlaybackQueue.items.value.size,
@@ -287,7 +317,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     }
 
     fun previousTrack(fromUser: Boolean = true): Boolean {
-        if (fromUser) lastSwitchAtMs = System.currentTimeMillis()
+        if (fromUser) {
+            // 记录 prev->last：连切判定锚点是上上次手势（单次手势不自我激活连切）
+            prevSwitchAtMs = lastSwitchAtMs
+            lastSwitchAtMs = System.currentTimeMillis()
+        }
         val prev = PlayModeLogic.previousIndex(
             PlaybackQueue.currentIndex.value,
             PlaybackQueue.items.value.size,
@@ -316,6 +350,19 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             if (prematureEndCount < 3 && dur > 30_000L && endedPos > 10_000L &&
                 endedPos < dur * 95 / 100 && dur - endedPos > 3_000L
             ) {
+                // 缓存截断自愈（2026-11-15 模拟器复现真机"seek 后半段自动切歌"）：
+                // 缓存 span 到 239s 截断而声明时长 254s → 播到 span 末端数据耗尽 ENDED
+                // → premature 判定续播——但同坏缓存断点每次都在同位置再 ENDED，3 次后
+                // 放行切歌（用户看到的"点后半段自动切歌"）。第一次续播可能是 URL 层问题
+                //（重解析换直链）；第二次起说明缓存断点持久性损坏 → 先删该 key 缓存再续播，
+                // 让重试走网络重取完整流，不再原地打转。
+                if (prematureEndCount >= 1) {
+                    val curUrl = PlayerController.state.value.currentUrl
+                    if (!curUrl.isNullOrBlank() && !curUrl.startsWith("file://")) {
+                        android.util.Log.w("YY-END", "连续提前结束：清缓存断点后重试 ${curUrl.take(80)}")
+                        runCatching { com.yinyue.player.player.cache.MusicCache.evictKey(context, curUrl) }
+                    }
+                }
                 prematureEndCount++
                 android.util.Log.w(
                     "YY-END",
@@ -378,6 +425,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     }
 
     fun playQueueItemAt(index: Int) {
+        // 同 nextTrack：手势记录 prev→last 链
+        prevSwitchAtMs = lastSwitchAtMs
         lastSwitchAtMs = System.currentTimeMillis()
         when (val item = PlaybackQueue.jumpTo(index)) {
             is PlaybackQueue.Item.Audio -> play(item.musicId)
@@ -693,7 +742,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 连切模式（用户报告"连续切歌时切歌 4-5 秒不可接受"，2026-11-08）：3s 内连续切歌时
         // 竞速预算减半——连切的用户在快速找歌，慢路径（慢轮+宽限+抖动重试）全部跳过，
         // 快速失败进兜底（本地缓存音轨秒起），每首 ~1-2s 内有响应
-        val rapid = rapidSwitching(System.currentTimeMillis(), lastSwitchAtMs)
+        val rapid = rapidSwitching(System.currentTimeMillis(), prevSwitchAtMs)
         if (rapid) android.util.Log.i("YY-SPEED", "连切模式：竞速预算减半，跳过慢轮/宽限/抖动重试")
         val raceIdeal = if (rapid) FAST_RACE_BUDGET_MS / 2 else FAST_RACE_BUDGET_MS
         // 竞速占用 min(剩余预算, 2s)：给慢轮与起播留足余量，冷启动首播也不越过全局预算
@@ -730,7 +779,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         var slowRoundsRun = 0
         if (autoSwitch) {
             // 连切模式：跳过慢轮（竞速失败就进兜底，本地缓存音轨秒起——慢轮的 5s+ 不可接受）
-            if (rapidSwitching(System.currentTimeMillis(), lastSwitchAtMs)) {
+            if (rapidSwitching(System.currentTimeMillis(), prevSwitchAtMs)) {
                 android.util.Log.i("YY-SPEED", "连切模式：跳过慢轮，直接兜底门禁")
             } else {
             var remaining = remoteCands.filter { it.id !in tried }
@@ -833,7 +882,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 瞬时抖动重试（自动切歌链全部失败的第一次，先延迟 2s 重走整条解析链再判死）：
         // 网络瞬断/CDN 抖动常在几秒内恢复，"点播放重试就成功"（用户实测）即此场景。
         // 每首只重试一次（jitterRetryUsed），重试仍失败才 autoSkip/exhausted。
-        if (jitterRetryDecision(jitterRetryUsed, autoSwitch, hasScript, rapidSwitching(System.currentTimeMillis(), lastSwitchAtMs))) {
+        if (jitterRetryDecision(jitterRetryUsed, autoSwitch, hasScript, rapidSwitching(System.currentTimeMillis(), prevSwitchAtMs))) {
             // 快速连切竞态：已被新请求取代 → 不重试（新链负责）
             if (supersededByNewerRequest(lastStartEpoch)) {
                 android.util.Log.i("YY-SPEED", "本链已被新请求取代，跳过抖动重试")

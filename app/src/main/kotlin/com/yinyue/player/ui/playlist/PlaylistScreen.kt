@@ -195,7 +195,12 @@ fun PlaylistScreen(onOpenPlayer: () -> Unit, onOpenDiscover: () -> Unit = {}) {
                             )
                             Spacer(Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = vm::playAll) {
+                                // 播放全部 → 开播第一首并直接进播放页（用户 2026-11-15：
+                                // 不要再手动点一下才能看到正在播的歌）
+                                Button(onClick = {
+                                    vm.playAll()
+                                    onOpenPlayer()
+                                }) {
                                     Icon(Icons.Filled.PlayArrow, null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("播放全部")
