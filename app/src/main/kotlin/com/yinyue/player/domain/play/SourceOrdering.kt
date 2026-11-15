@@ -83,10 +83,15 @@ object SourceOrdering {
         )
         // 拉黑行沉底（仅显示口径）：永远排在全部可用行之后
         val blacklistedOrdered = blacklistedRows.sortedBy { it.id }
+        // 候选口径（起播/切源）只返回**完整版**（clean 组）——词表命中的剪辑/DJ 版、
+        // 时长不对的短剪辑全部不参与起播（2026-11-15 用户实测"音源1非兜底，2 分多的
+        // 剪辑版优先级最高"：平台脚本优先级（platformPriority 第一比较器）会让高优
+        // 平台的剪辑版压过其他平台的完整原曲，仅沉底不够，必须从候选剔除）。
+        // 原曲全失效时宁可走 B站兜底，也不自动播剪辑版；弹层保留全部行供手动切换。
         return if (includeBlacklisted) {
             ordered + clipOrdered + shortOrdered + blacklistedOrdered
         } else {
-            ordered + clipOrdered
+            ordered
         }
     }
 
