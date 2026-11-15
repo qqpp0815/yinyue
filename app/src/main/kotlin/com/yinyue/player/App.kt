@@ -13,6 +13,9 @@ class App : Application(), ImageLoaderFactory {
         super.onCreate()
         // 崩溃日志：把最后一次未捕获异常落盘（设置页「崩溃日志」可查看），便于定位闪退
         com.yinyue.player.CrashLogger.install(this)
+        // 扩大 logcat 主缓冲 256KB→4MB（用户真机复现"连跳 3 首"后导出日志时，
+        // 早期行已被滚动覆盖——缓冲加大保留更多现场，2026-11-08）
+        runCatching { Runtime.getRuntime().exec(arrayOf("logcat", "-G", "4M")).waitFor() }
         // 五平台元数据源（Task 6 / 6a~6d），搜索池随注册自动生效
         com.yinyue.player.data.source.SourceRegistry.register(com.yinyue.player.data.source.kw.KwProvider())
         com.yinyue.player.data.source.SourceRegistry.register(com.yinyue.player.data.source.wy.WyProvider())

@@ -174,9 +174,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching {
                     val app = getApplication<Application>()
                     val tags = listOf(
-                        "YY-SPEED:I", "YY-SKIP:I", "YY-END:W", "YY-PROBE:I", "YY-WARM:I",
-                        "YY-QUEUE:I", "YY-FOCUS:W", "YY-DL:I", "YY-SOURCE:I", "YY-DEBUG:I",
-                        "ScriptHealth:I", "YinYue:I",
+                        "YY-SPEED", "YY-SKIP", "YY-END", "YY-PROBE", "YY-WARM",
+                        "YY-QUEUE", "YY-FOCUS", "YY-DL", "YY-SOURCE", "YY-DEBUG",
+                        "ScriptHealth", "YinYue",
                     )
                     val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-s", *tags.toTypedArray()))
                     val text = proc.inputStream.bufferedReader().use { it.readText() }
