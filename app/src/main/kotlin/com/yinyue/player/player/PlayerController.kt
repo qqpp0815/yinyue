@@ -368,16 +368,19 @@ object PlayerController {
         // UI 进度条按声明时长（平台元数据 254s）画，实际流/本地文件只有 239s——
         // seek 落在流末尾之外 → 播放器 clamp 后立即 EOF → ENDED → 续播链又 seek 同一
         // hold 残留值 → 无限 ENDED 循环。clamp 后 seek 永不超界，循环根除。
-        val durMs = runCatching { controller?.duration?.takeIf { it > 0 } }.getOrNull()
-        val target = if (durMs != null) {
-            positionMs.coerceIn(0L, durMs - 300)
-        } else {
-            positionMs.coerceAtLeast(0)
+        // clamp 的 duration 读取必须在主线程、与 c.seekTo 同一时刻（换歌竞态：
+        // playUrl 的 setMediaItem 尚未执行时 controller.duration 还是上一首的，
+        // 用上一首时长 clamp 新歌断点会算出错误目标）。
+        val holdTarget = positionMs.coerceAtLeast(0)
+        seekHold.onSeek(holdTarget, System.currentTimeMillis())
+        _position.value = holdTarget // 乐观更新：松手瞬间进度条就停在目标位置
+        android.util.Log.i("YY-SPEED", "seek → ${holdTarget}ms（本地乐观更新，等待播放器到位）")
+        onMain {
+            val c = controller ?: return@onMain
+            val durMs = c.duration.takeIf { it > 0 }
+            val target = if (durMs != null) holdTarget.coerceIn(0L, durMs - 300) else holdTarget
+            c.seekTo(target)
         }
-        seekHold.onSeek(target, System.currentTimeMillis())
-        _position.value = target // 乐观更新：松手瞬间进度条就停在目标位置
-        android.util.Log.i("YY-SPEED", "seek → ${target}ms（本地乐观更新，等待播放器到位）")
-        onMain { controller?.seekTo(target) }
     }
 
     /**

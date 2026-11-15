@@ -294,9 +294,11 @@ class MusicUrlResolver private constructor(private val context: Context) {
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
                 val page = provider.search(keyword, 1, 10)
-                val match = page.list.firstOrNull { it.remoteTrackId == link.remoteTrackId }
-                    ?: page.list.firstOrNull()
-                match?.let {
+                // 只接受 trackId 精确匹配（2026-11-15：旧版匹配失败 fallback 到搜索第 1 条，
+                // 会把别的歌的元数据（歌名/歌手）固化到本链接的 musicInfoJson——脚本
+                // getPlayUrl 拿着别的歌的信息取链 → 返回别的歌的 URL → 界面 A 歌、
+                // 听到的是 B 歌（用户实测"界面如愿、听到山水之间"）。匹配失败宁缺毋滥。
+                page.list.firstOrNull { it.remoteTrackId == link.remoteTrackId }?.let {
                     cacheRaw(it)
                     if (link.durationMs == null && it.durationMs != null) {
                         runCatching { db.audioLinkDao().updateDuration(link.id, it.durationMs) }

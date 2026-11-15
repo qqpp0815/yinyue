@@ -707,7 +707,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             )
             android.util.Log.i(
                 "YY-SPEED",
-                "起播 ${System.currentTimeMillis() - bootT0}ms（脚本 ${link.platform}@${resolved.quality.lxName}）",
+                "起播 ${System.currentTimeMillis() - bootT0}ms（脚本 ${link.platform}@${resolved.quality.lxName}）" +
+                    " music=${music.songName} url=${resolved.url.take(120)}",
             )
             SourcePreflight.warmNext(context)
             prefetchMv(music)
