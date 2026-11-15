@@ -161,6 +161,39 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 导出运行日志（用户自助抓"自动连续切歌/车机暂停"现场，2026-11-08）：
+     * 抓取 logcat 环形缓冲中的 YY- 行（切源/跳歌/兜底/宽限/预热/拉黑）+ 关键日志，
+     * 写到应用外部私有目录 logs/runtime_log.txt——用户通过文件管理器或
+     * `adb pull /sdcard/Android/data/com.yinyue.player/files/logs/runtime_log.txt` 提供给开发者。
+     */
+    fun exportRuntimeLog() {
+        viewModelScope.launch {
+            // IO 线程：Runtime.exec + 读流不能在主线程（会卡死 UI——用户报告"点击导出无响应"）
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val app = getApplication<Application>()
+                    val tags = listOf(
+                        "YY-SPEED:I", "YY-SKIP:I", "YY-END:W", "YY-PROBE:I", "YY-WARM:I",
+                        "YY-QUEUE:I", "YY-FOCUS:W", "YY-DL:I", "YY-SOURCE:I", "YY-DEBUG:I",
+                        "ScriptHealth:I", "YinYue:I",
+                    )
+                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-s", *tags.toTypedArray()))
+                    val text = proc.inputStream.bufferedReader().use { it.readText() }
+                    proc.waitFor()
+                    val dir = java.io.File(app.getExternalFilesDir(null), "logs").apply { mkdirs() }
+                    val f = java.io.File(dir, "runtime_log.txt")
+                    f.writeText(text)
+                    _state.value = _state.value.copy(
+                        message = "运行日志已导出（${text.length} 字符）：Android/data/com.yinyue.player/files/logs/runtime_log.txt",
+                    )
+                }.onFailure { e ->
+                    _state.value = _state.value.copy(message = "日志导出失败：${e.message}")
+                }
+            }
+        }
+    }
+
     fun refreshPending() {
         viewModelScope.launch {
             // 待定确认队列：verifiedOriginal == PENDING 的实体（多平台投票无法定论的那些）

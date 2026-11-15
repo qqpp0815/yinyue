@@ -245,6 +245,14 @@ fun SettingsPage(
         }
         item {
             SettingRow(
+                "导出运行日志",
+                subtitle = "自动连续切歌/车机暂停等问题的现场记录（YY- 行）：导出后通过文件管理器或数据线提供",
+                value = "导出",
+                onClick = { vm.exportRuntimeLog() },
+            )
+        }
+        item {
+            SettingRow(
                 "崩溃日志",
                 subtitle = "闪退排查用：记录最后一次崩溃堆栈",
                 value = if (crashText == null) "无" else "有",
