@@ -742,6 +742,30 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             if (startPos > 0) PlayerController.seekTo(startPos)
             lastStartEpoch = epoch
             if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) return false
+            // 时长校验 = 用户方案"标准原版时长查找表"（2026-11-15）落地：
+            // 查找表 = 实体聚合时多平台时长**众数**（SearchDispatcher.bestDurationOf，
+            // 多平台一致的那个即网上可查的标准原版时长），持久化在 music.durationMs 跨会话使用。
+            // 起播就绪后用播放器读到的**流实际时长**与查找表比对，超过**秒级误差（±5s）**
+            // 即剔除该候选（走下一候选/兜底）——筛出来的只能是标准原版。
+            // ±5s 秒级容差覆盖平台间编码/片头差异（1-3s）；B站兜底流不走本路径（MV 音轨
+            // 与原曲本就有 ±15s 内容差异，兜底"有得听就行"）。
+            run {
+                val streamDur = PlayerController.state.value.durationMs
+                // 查找表基准：官方网站精确匹配（网易云等）优先，聚合众数 fallback
+                val baseline = StandardDurationResolver.lookup(context, music.songName, music.artistName, music.durationMs) ?: 0L
+                if (baseline > 30_000L && streamDur > 1_000L) {
+                    val dev = if (streamDur > baseline) streamDur - baseline else baseline - streamDur
+                    if (dev > 5_000L) {
+                        android.util.Log.w(
+                            "YY-END",
+                            "时长偏差 stream=${streamDur / 1000}s vs 查找表=${baseline / 1000}s" +
+                                "（差 ${dev / 1000}s）「${music.songName}」@${link.platform} 剔除候选重试",
+                        )
+                        SourceHealth.clearLock(context, link.id)
+                        return false
+                    }
+                }
+            }
             autoSkipFailCount = 0
             jitterRetryUsed = false // 起播成功：抖动重试配额复位
             // 注意：midPlaybackRetryCount **不能**在这里清零（2026-11-15 用户报告"自动播放
