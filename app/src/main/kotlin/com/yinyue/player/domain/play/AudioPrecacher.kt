@@ -40,6 +40,8 @@ object AudioPrecacher {
                     .setLength(bytes)
                     .build()
                 var total = 0L
+                val head = ByteArray(64)
+                var headLen = 0
                 try {
                     dataSource.open(dataSpec)
                     val buf = ByteArray(64_000)
@@ -47,12 +49,28 @@ object AudioPrecacher {
                         val want = minOf(buf.size.toLong(), bytes - total).toInt()
                         val r = dataSource.read(buf, 0, want)
                         if (r == C.RESULT_END_OF_INPUT) break
+                        // 记下响应前 64 字节做魔数验证（真机日志：kw 坏流返回错误页，
+                        // 旧版原样写入 SimpleCache → 播放缓存命中必失败）
+                        if (headLen < head.size) {
+                            val copyN = minOf(r, head.size - headLen)
+                            System.arraycopy(buf, 0, head, headLen, copyN)
+                            headLen += copyN
+                        }
                         total += r
                     }
                 } finally {
                     dataSource.close()
                 }
-                total >= bytes * 9 / 10
+                val ok = total >= bytes * 9 / 10
+                if (ok && headLen >= 8 && !com.yinyue.domain.play.AudioSniffer.isAudioHead(head.copyOf(headLen))) {
+                    android.util.Log.i(
+                        "YY-WARM",
+                        "预缓存命中坏流（非音频容器），丢弃：${url.take(80)}",
+                    )
+                    runCatching { cache.removeResource(url) }
+                    return@runCatching false
+                }
+                ok
             }.getOrDefault(false)
         }
 }

@@ -124,9 +124,25 @@ class PlaybackCoordinator private constructor(private val context: Context) {
      * 最近一次用户切歌时刻（nextTrack/previousTrack/playQueueItemAt 写入）：
      * 3s 内再次切歌 = 连切模式——竞速预算减半、跳过慢轮/宽限/抖动重试，
      * 快速失败进兜底（本地缓存音轨秒起）。连切的用户在快速找歌，慢路径不可接受。
+     * （仅用户手势刷新：ENDED/autoSkip 传 fromUser=false，防跳歌链自我维持连切，2026-11-15）
      */
     @Volatile
     private var lastSwitchAtMs: Long = 0L
+
+    /**
+     * 正在播放的网络直链（CacheDataSource 的 key）：起播成功时 markPlaying 纳入
+     * 淘汰保护，切歌/起播新链时 clearPlaying。本地文件（file://）不经过缓存，不标记。
+     */
+    @Volatile
+    private var playingCacheUrl: String? = null
+
+    /**
+     * 播放中错误断点重竞速计数（2026-11-15 真机日志）：起播成功后播到中途/尾部的错误
+     * （缓存 span 被删 FILE_NOT_FOUND、CDN 断流等）旧版无任何恢复路径——播放器停在 IDLE
+     * 直到用户手动点播放。监听错误流后同曲从当前位置重走解析链，上限 2 次防死循环。
+     */
+    @Volatile
+    private var midPlaybackRetryCount: Int = 0
 
     @Volatile
     private var playMode: PlayMode = PlayMode.DEFAULT
@@ -146,6 +162,27 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         PlayerController.onPrevious = { previousTrack() }
         scope.launch {
             PlayerController.ended.collect { onTrackEnded() }
+        }
+        // 播放中错误断点恢复（2026-11-15 真机日志：红昭愿播到尾部缓存 span 被淘汰
+        // → ERROR_CODE_IO_FILE_NOT_FOUND 空路径 → IDLE 停止，旧版无恢复路径，
+        // 5 秒空窗后靠用户手动点播放）。起播已成功的曲子中途报错：同曲从当前位置
+        // 重走解析链（断点重竞速），上限 2 次（playbackErrorRetryCount 起播成功清零）。
+        scope.launch {
+            PlayerController.errors.collect { err ->
+                val mid = _nowPlaying.value
+                if (mid.musicId <= 0L) return@collect          // MV 线有自己的恢复路径
+                if (mid.exhausted) return@collect              // 起播链失败分支已在处理
+                if (err.epoch != PlayerController.lastStartEpoch) return@collect // 旧纪元错误
+                if (midPlaybackRetryCount >= 2) return@collect
+                midPlaybackRetryCount++
+                val resumePos = PlayerController.position.value
+                    .coerceIn(0L, (mid.durationMs ?: 0L).takeIf { it > 0L } ?: Long.MAX_VALUE)
+                android.util.Log.w(
+                    "YY-END",
+                    "播放中错误 ${err.errorCode} @${resumePos / 1000}s，「${mid.songName}」断点重竞速（第 $midPlaybackRetryCount 次）",
+                )
+                play(mid.musicId, resumePos)
+            }
         }
         // 最近播放：起播且 musicId 变化时落一条记录（MV 不计入）
         scope.launch {
@@ -230,8 +267,12 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             },
         )
     }
-    fun nextTrack(): Boolean {
-        lastSwitchAtMs = System.currentTimeMillis()
+    /** 切下一首。fromUser=true（车机/通知栏/手势）才刷新连切窗口——
+     *  自然播完（ENDED）与失败自动跳歌（autoSkip）是系统行为，2026-11-15 真机日志实证：
+     *  autoSkip 链每跳都调 nextTrack 刷新 lastSwitchAtMs → 后续每跳全程"连切模式"
+     *  （跳过慢轮+B站兜底）→ 坏流直接判死 → 连锁跳歌不止。 */
+    fun nextTrack(fromUser: Boolean = true): Boolean {
+        if (fromUser) lastSwitchAtMs = System.currentTimeMillis()
         val next = PlayModeLogic.nextIndex(
             PlaybackQueue.currentIndex.value,
             PlaybackQueue.items.value.size,
@@ -245,8 +286,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         return true
     }
 
-    fun previousTrack(): Boolean {
-        lastSwitchAtMs = System.currentTimeMillis()
+    fun previousTrack(fromUser: Boolean = true): Boolean {
+        if (fromUser) lastSwitchAtMs = System.currentTimeMillis()
         val prev = PlayModeLogic.previousIndex(
             PlaybackQueue.currentIndex.value,
             PlaybackQueue.items.value.size,
@@ -291,7 +332,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             PlayMode.NONE -> stopAtQueueEnd()
             else -> {
                 if (PlaybackQueue.items.value.isNotEmpty()) {
-                    nextTrack()
+                    nextTrack(fromUser = false)
                 } else if (mv != null) {
                     if (playMode == PlayMode.LIST) stopAtQueueEnd() else replayMv()
                 } else {
@@ -382,7 +423,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 }
             }
             if (_nowPlaying.value.playingLinkId == linkId && playMode != PlayMode.NONE) {
-                if (currentMv == null && nextTrack()) return@launch
+                // 系统自动切走（拉黑当前播放）：不刷新连切窗口
+                if (currentMv == null && nextTrack(fromUser = false)) return@launch
             }
         }
     }
@@ -463,7 +505,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private suspend fun playInternal(musicId: Long, resumePositionMs: Long) {
         currentMv = null
         val sameSong = currentMusicId == musicId
-        if (!sameSong) prematureEndCount = 0 // 换歌即清"提前结束"计数（3 次上限针对同一首歌）
+        if (!sameSong) {
+            prematureEndCount = 0 // 换歌即清"提前结束"计数（3 次上限针对同一首歌）
+            // 换歌清"播放中错误重试"计数，并解除上一首的淘汰保护
+            midPlaybackRetryCount = 0
+            playingCacheUrl?.let { MusicCache.clearPlaying(it) }
+            playingCacheUrl = null
+        }
         currentMusicId = musicId
         val fromIdx = PlaybackQueue.currentIndex.value
         if (PlaybackQueue.syncIndexToAudio(musicId)) {
@@ -555,8 +603,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) return false
             autoSkipFailCount = 0
             jitterRetryUsed = false // 起播成功：抖动重试配额复位
+            midPlaybackRetryCount = 0
             cancelFallbackProbe()
             recordPlayHistory(musicId)
+            // 正在播放的缓存 key 纳入淘汰保护：read-through 写缓存进行中，
+            // 被预缓存触发的 LRU 淘汰删掉 span 会让播到尾部报 FILE_NOT_FOUND 空路径（真机日志实证）
+            playingCacheUrl?.let { MusicCache.clearPlaying(it) }
+            MusicCache.markPlaying(resolved.url)
+            playingCacheUrl = resolved.url
             val linkState = when (link.cacheState) {
                 CacheState.LOCAL -> "本地缓存"
                 CacheState.EXPIRED -> "已失效"
@@ -601,7 +655,18 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 music.coverUrl,
             )
             if (startPosition > 0) PlayerController.seekTo(startPosition)
-            if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) continue
+            if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) {
+                // 本地缓存文件坏（起播超时）：自愈——缓存文件（非用户导入）删除并标 EXPIRED，
+                // 让下次播放直接走网络解析，而不是每轮先卡在这条坏缓存 2.5s（真机 2026-11-15 日志）
+                if (link.platform != "local") {
+                    android.util.Log.i("YY-DL", "本地缓存起播失败，删除坏缓存条目：${localFile.name}")
+                    runCatching { localFile.delete() }
+                    runCatching {
+                        db.audioLinkDao().updateLocalPath(link.id, null, CacheState.EXPIRED)
+                    }
+                }
+                continue
+            }
             autoSkipFailCount = 0
             cancelFallbackProbe()
             recordPlayHistory(musicId)
@@ -788,7 +853,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         if (autoSkipEnabled && AutoSkipGuard.shouldSkip(autoSkipFailCount, PlaybackQueue.items.value.size)) {
             autoSkipFailCount++
             android.util.Log.i("YY-SKIP", "「${music.songName}」无可用音源，自动切换下一首（连续第 $autoSkipFailCount 首）")
-            if (nextTrack()) return
+            // 系统跳歌：不刷新连切窗口——否则跳歌链全程保持连切模式，慢轮/B站兜底永远被跳过
+            if (nextTrack(fromUser = false)) return
         } else {
             // exhausted 终态：pause 保留当前 MediaItem（2026-11-08，用户报告"车机显示下一首
             // 被停止"、"播放键变成停止键"）——stopAndClear 的 c.stop() 会让 PlaybackState 变

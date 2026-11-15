@@ -409,7 +409,24 @@ class MusicUrlResolver private constructor(private val context: Context) {
                                 probeClient.newCall(request).execute().use { response ->
                                     if (response.code != 206 && response.code != 200) return@use false
                                     val stream = response.body?.byteStream() ?: return@use false
-                                    stream.read() >= 0
+                                    // 魔数验证（2026-11-15 真机日志）：旧口径只查"非空"，
+                                    // HTTP 200 错误页被当可播 → 起播 PARSING_CONTAINER_UNSUPPORTED
+                                    // → 连锁跳歌。读前 64 字节验音频容器头，坏流在探测层淘汰。
+                                    val head = ByteArray(64)
+                                    var n = 0
+                                    while (n < head.size) {
+                                        val r = stream.read(head, n, head.size - n)
+                                        if (r < 0) break
+                                        n += r
+                                    }
+                                    val ok = n >= 8 && com.yinyue.domain.play.AudioSniffer.isAudioHead(head.copyOf(n))
+                                    if (!ok && com.yinyue.domain.play.AudioSniffer.looksLikeErrorPage(head.copyOf(n))) {
+                                        android.util.Log.i(
+                                            "YY-SPEED",
+                                            "探测命中坏流（错误页/非音频容器）：${url.take(80)}",
+                                        )
+                                    }
+                                    ok
                                 }
                             }.getOrDefault(false)
                             url to ok

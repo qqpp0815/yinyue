@@ -100,6 +100,23 @@ object MusicCache {
     /** 仅供单测断言保护集（回归 bug：保护的是 fav:<id> 字符串，而缓存 span key 是 URL，永远匹配不上） */
     internal fun protectedKeysSnapshot(): Set<String> = protectedKeys.toSet()
 
+    /**
+     * 标记"正在播放"的缓存 key（= 直链 URL，CacheDataSource 按 uri 做 key）：
+     * 播放是 read-through 写缓存进行中，淘汰器若删掉这些 span，播到尾部就是
+     * FileDataSource 空路径 ENOENT（真机 2026-11-15 日志实证）。切歌时 clear。
+     * 播放路径上 cacheDataSourceFactory 必已构造 → evictor 必非空。
+     */
+    fun markPlaying(url: String) {
+        val ev = evictor ?: return
+        if (url.isBlank()) return
+        ev.inUseKeys = ev.inUseKeys + url
+    }
+
+    fun clearPlaying(url: String) {
+        val ev = evictor ?: return
+        ev.inUseKeys = ev.inUseKeys - url
+    }
+
     fun clearAll(context: Context) {
         synchronized(this) {
             audioCache?.release()
@@ -149,6 +166,14 @@ object MusicCache {
 
 /**
  * LRU + 收藏保护的自定义淘汰器：淘汰策略由纯函数 CacheEvictorLogic 决策。
+ *
+ * 2026-11-15 真机日志修复（播放到尾部 FILE_NOT_FOUND 空路径）：
+ * ① 旧版 spans 是 Map<String, CacheSpan>——同 key 多个 span 互相覆盖，
+ *    totalBytes 只剩"每个 key 最后一个 span 的长度"，配额统计严重低估；
+ * ② requiresCacheSpanTouches=false 让 LRU 退化成 FIFO（读时不刷新 touch），
+ *    正在播放的曲子（最早写入）反而最先被淘汰；
+ * ③ 正在播放的 key（read-through 缓存写入中）从未纳入保护——预缓存写入触发
+ *    淘汰时会把当前曲的 span 删掉，播到尾部 FileDataSource 空路径 ENOENT。
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ProtectedLruEvictor(
@@ -156,8 +181,13 @@ class ProtectedLruEvictor(
     private val protectedKeys: Set<String>,
 ) : CacheEvictor {
 
-    private val spans = LinkedHashMap<String, CacheSpan>(64, 0.75f, /* accessOrder = */ false)
+    /** key → 该 key 的全部 span（同 key 多 span 必须全量记录，否则配额统计失真） */
+    private val spans = HashMap<String, MutableList<CacheSpan>>(64)
     private var totalBytes = 0L
+
+    /** 正在播放的缓存 key（URL）：读时写缓存进行中，绝不淘汰 */
+    @Volatile
+    var inUseKeys: Set<String> = emptySet()
 
     override fun onCacheInitialized() {
         // SimpleCache 初始化后 spans 由 onSpanAdded 回放
@@ -167,25 +197,23 @@ class ProtectedLruEvictor(
         // 不预占额度；写入完成后的 onSpanAdded 触发淘汰
     }
 
-    override fun requiresCacheSpanTouches(): Boolean = false
+    override fun requiresCacheSpanTouches(): Boolean = true
 
     override fun onSpanAdded(cache: Cache, span: CacheSpan) {
-        val old = spans.put(span.key, span)
-        if (old != null) totalBytes -= old.length
+        spans.getOrPut(span.key) { mutableListOf() }.add(span)
         totalBytes += span.length
         evictIfNeeded(cache)
     }
 
     override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
-        val old = spans.remove(span.key)
-        if (old != null) totalBytes -= old.length
+        val list = spans[span.key]
+        if (list != null && list.remove(span)) totalBytes -= span.length
     }
 
     override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
-        spans.remove(oldSpan.key)
-        totalBytes -= oldSpan.length
-        val old = spans.put(newSpan.key, newSpan)
-        if (old != null) totalBytes -= old.length
+        val list = spans[oldSpan.key]
+        if (list != null && list.remove(oldSpan)) totalBytes -= oldSpan.length
+        spans.getOrPut(newSpan.key) { mutableListOf() }.add(newSpan)
         totalBytes += newSpan.length
     }
 
@@ -195,13 +223,20 @@ class ProtectedLruEvictor(
 
     private fun evictIfNeeded(cache: Cache) {
         if (totalBytes <= quotaBytes) return
-        val ordered = spans.entries
-            .map { CacheEvictorLogic.SpanInfo(it.key, it.value.length, it.value.lastTouchTimestamp) }
-            .sortedBy { it.lastTouchOrder }
-        for (key in CacheEvictorLogic.planEvictions(ordered, protectedKeys, quotaBytes)) {
-            val span = spans.remove(key) ?: continue
-            runCatching { cache.removeSpan(span) }
-            totalBytes -= span.length
+        val ordered = spans.entries.flatMap { (key, list) ->
+            list.map { CacheEvictorLogic.SpanInfo(key, it.length, it.lastTouchTimestamp) }
+        }
+        val inUse = inUseKeys
+        val skip = if (inUse.isEmpty()) protectedKeys else protectedKeys + inUse
+        for (key in CacheEvictorLogic.planEvictions(ordered, skip, quotaBytes)) {
+            val list = spans[key] ?: continue
+            val it = list.iterator()
+            while (it.hasNext()) {
+                val span = it.next()
+                it.remove()
+                totalBytes -= span.length
+                runCatching { cache.removeSpan(span) }
+            }
         }
     }
 }
