@@ -56,4 +56,6 @@ data class AudioLink(
     val resolvedAt: Long? = null,
     val resolvedQuality: String? = null,
     val resolvedScriptId: String? = null,
+    /** 用户永久拉黑（v0.13.56）：听歌页一键拉黑，排序/取链先过滤；true 时不参与自动候选 */
+    val blacklisted: Boolean = false,
 )

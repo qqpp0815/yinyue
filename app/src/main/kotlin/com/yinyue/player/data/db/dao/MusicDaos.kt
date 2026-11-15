@@ -145,6 +145,10 @@ interface AudioLinkDao {
     )
     suspend fun updateResolved(id: Long, url: String?, atMs: Long?, quality: String?, scriptId: String?)
 
+    /** 一键拉黑（永久，除非手动解除；起播候选直接过滤） */
+    @Query("UPDATE audio_link SET blacklisted = :blacklisted WHERE id = :id")
+    suspend fun setBlacklisted(id: Long, blacklisted: Boolean)
+
     @Query("DELETE FROM audio_link WHERE musicId = :musicId")
     suspend fun deleteByMusicId(musicId: Long)
 

@@ -104,6 +104,30 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     @Volatile
     private var prematureEndCount: Int = 0
 
+    /**
+     * 本链最近一次起播请求的纪元（playResolved 里写入）。快速连切时若已被更新的请求取代
+     * （PlayerController.lastStartEpoch > 此值），旧链在关键分支前静默退出（2026-11-08）。
+     */
+    @Volatile
+    private var lastStartEpoch: Int = 0
+
+    /**
+     * 瞬时抖动重试标记（用户报告"播放着自动下一首时概率暂停，怀疑切歌逻辑导致所有音源失效"，
+     * 2026-11-07）：自动续播瞬间网络/CDN 抖动会让全部候选起播等待超时 → 误判"所有音源失效"
+     * → exhaust 暂停（用户点播放重试就成功=瞬时抖动）。全部候选失败后先做**一次**延迟重试
+     * （重走解析链），仍失败才走 autoSkip/exhausted。换歌与起播成功时清零，防死循环。
+     */
+    @Volatile
+    private var jitterRetryUsed: Boolean = false
+
+    /**
+     * 最近一次用户切歌时刻（nextTrack/previousTrack/playQueueItemAt 写入）：
+     * 3s 内再次切歌 = 连切模式——竞速预算减半、跳过慢轮/宽限/抖动重试，
+     * 快速失败进兜底（本地缓存音轨秒起）。连切的用户在快速找歌，慢路径不可接受。
+     */
+    @Volatile
+    private var lastSwitchAtMs: Long = 0L
+
     @Volatile
     private var playMode: PlayMode = PlayMode.DEFAULT
 
@@ -207,6 +231,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         )
     }
     fun nextTrack(): Boolean {
+        lastSwitchAtMs = System.currentTimeMillis()
         val next = PlayModeLogic.nextIndex(
             PlaybackQueue.currentIndex.value,
             PlaybackQueue.items.value.size,
@@ -221,6 +246,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     }
 
     fun previousTrack(): Boolean {
+        lastSwitchAtMs = System.currentTimeMillis()
         val prev = PlayModeLogic.previousIndex(
             PlaybackQueue.currentIndex.value,
             PlaybackQueue.items.value.size,
@@ -243,9 +269,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 连续 3 次仍提前结束则放行走正常切歌，避免死循环。NONE 模式不介入；MV 线有自己的重播逻辑。
         if (mv == null && currentMusicId != 0L && playMode != PlayMode.NONE) {
             val endedPos = PlayerController.position.value
-            val dur = _nowPlaying.value.durationMs ?: 0L
+            val actualDur = PlayerController.state.value.durationMs
+            val declaredDur = _nowPlaying.value.durationMs ?: 0L
+            val dur = if (actualDur > 0L) actualDur else declaredDur
             if (prematureEndCount < 3 && dur > 30_000L && endedPos > 10_000L &&
-                endedPos < dur * 92 / 100 && dur - endedPos > 10_000L
+                endedPos < dur * 95 / 100 && dur - endedPos > 3_000L
             ) {
                 prematureEndCount++
                 android.util.Log.w(
@@ -309,6 +337,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     }
 
     fun playQueueItemAt(index: Int) {
+        lastSwitchAtMs = System.currentTimeMillis()
         when (val item = PlaybackQueue.jumpTo(index)) {
             is PlaybackQueue.Item.Audio -> play(item.musicId)
             is PlaybackQueue.Item.Mv -> playMv(item.bvid, item.title, item.artist)
@@ -331,6 +360,36 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             val music = db.musicDao().findById(musicId) ?: return@launch
             db.musicDao().update(music.copy(defaultSourceId = "${link.platform}:${link.remoteTrackId}"))
         }
+    }
+
+    /** 一键拉黑（永久）：音源列表点「拉黑」，**立即生效**——
+     *  ① 清锁定直链与组合缓存（否则 resolve 命中缓存，切歌仍会返回被拉黑的链接）；
+     *  ② 被拉黑的是默认源 → 清空默认源（下次播放按常规优先级重新锁定）；
+     *  ③ 若拉黑的是当前播放中的链接，自动切下一首（用户拉黑 = 不想听这个）。
+     *  拉黑行仍在音源列表可见（可解除拉黑）。 */
+    fun blacklistLink(linkId: Long) {
+        scope.launch {
+            db.audioLinkDao().setBlacklisted(linkId, true)
+            SourceHealth.clearLock(context, linkId)
+            MusicUrlResolver.invalidateCombo(linkId)
+            // 被拉黑的是默认源 → 清空 defaultSourceId（重新锁定其他源）
+            val link = db.audioLinkDao().findById(linkId)
+            if (link != null) {
+                val blackKey = "${link.platform}:${link.remoteTrackId}"
+                val music = currentMusicId.takeIf { it != 0L }?.let { db.musicDao().findById(it) }
+                if (music?.defaultSourceId == blackKey) {
+                    db.musicDao().update(music.copy(defaultSourceId = null))
+                }
+            }
+            if (_nowPlaying.value.playingLinkId == linkId && playMode != PlayMode.NONE) {
+                if (currentMv == null && nextTrack()) return@launch
+            }
+        }
+    }
+
+    /** 解除拉黑（音源列表长按/设置）：仅恢复该链接 */
+    fun unblacklistLink(linkId: Long) {
+        scope.launch { db.audioLinkDao().setBlacklisted(linkId, false) }
     }
 
     suspend fun isDefaultSource(musicId: Long, link: AudioLink): Boolean {
@@ -424,7 +483,12 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             sameSong -> PlayerController.position.value
             else -> 0L
         }
-        if (!sameSong) PlayerController.stopAndClear()
+        if (!sameSong) {
+            PlayerController.stopAndClear()
+            // 换歌清掉"瞬时抖动重试"标记：抖动重试每个新曲只给一次，防死循环
+            jitterRetryUsed = false
+        }
+        lastStartEpoch = PlayerController.lastStartEpoch
 
         _nowPlaying.value = _nowPlaying.value.copy(
             musicId = musicId,
@@ -479,9 +543,18 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             attemptedAny = 1
             MusicCache.registerKey(musicId, resolved.url)
             val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs, music.coverUrl)
+            PlayerController.replaceCurrentMediaItem(
+                resolved.url,
+                music.songName,
+                music.artistName,
+                music.durationMs,
+                music.coverUrl,
+            )
             if (startPos > 0) PlayerController.seekTo(startPos)
+            lastStartEpoch = epoch
             if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) return false
             autoSkipFailCount = 0
+            jitterRetryUsed = false // 起播成功：抖动重试配额复位
             cancelFallbackProbe()
             recordPlayHistory(musicId)
             val linkState = when (link.cacheState) {
@@ -520,6 +593,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 music.artistName,
                 music.durationMs,
             )
+            PlayerController.replaceCurrentMediaItem(
+                "file://${localFile.absolutePath}",
+                music.songName,
+                music.artistName,
+                music.durationMs,
+                music.coverUrl,
+            )
             if (startPosition > 0) PlayerController.seekTo(startPosition)
             if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) continue
             autoSkipFailCount = 0
@@ -545,8 +625,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         )
         val raceLinks = if (autoSwitch) remoteCands else remoteCands.take(1)
         val raceT0 = System.currentTimeMillis()
+        // 连切模式（用户报告"连续切歌时切歌 4-5 秒不可接受"，2026-11-08）：3s 内连续切歌时
+        // 竞速预算减半——连切的用户在快速找歌，慢路径（慢轮+宽限+抖动重试）全部跳过，
+        // 快速失败进兜底（本地缓存音轨秒起），每首 ~1-2s 内有响应
+        val rapid = rapidSwitching(System.currentTimeMillis(), lastSwitchAtMs)
+        if (rapid) android.util.Log.i("YY-SPEED", "连切模式：竞速预算减半，跳过慢轮/宽限/抖动重试")
+        val raceIdeal = if (rapid) FAST_RACE_BUDGET_MS / 2 else FAST_RACE_BUDGET_MS
         // 竞速占用 min(剩余预算, 2s)：给慢轮与起播留足余量，冷启动首播也不越过全局预算
-        val raceBudget = budgetWithin(deadlineAt, FAST_RACE_BUDGET_MS, 400L)
+        val raceBudget = budgetWithin(deadlineAt, raceIdeal, 400L)
         val winner = if (raceBudget == null) {
             android.util.Log.i("YY-SPEED", "竞速跳过：全局预算仅剩 ${remainingBootMs(deadlineAt)}ms")
             null
@@ -562,6 +648,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             tried.add(winner.link.id)
             _nowPlaying.value = _nowPlaying.value.copy(switching = true)
             if (playResolved(winner.link, winner.resolved, startPosition, deadlineAt)) return
+            // 快速连切竞态：本链已被更新的起播请求取代 → 整链静默退出（新链负责播放）
+            if (supersededByNewerRequest(lastStartEpoch)) {
+                android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（竞速失败分支）")
+                return
+            }
             // 起播失败 ≠ 音源失效：只丢掉这条（可能已过期的）锁定直链，让下轮重新取链；
             // 不标 EXPIRED —— 否则"慢但可用"的源会被误判为失效而切到音源2（超时只降级放行的口径）。
             SourceHealth.clearLock(context, winner.link.id)
@@ -573,6 +664,10 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 避免预算一紧张就绕过音源1直接跳 B站兜底。
         var slowRoundsRun = 0
         if (autoSwitch) {
+            // 连切模式：跳过慢轮（竞速失败就进兜底，本地缓存音轨秒起——慢轮的 5s+ 不可接受）
+            if (rapidSwitching(System.currentTimeMillis(), lastSwitchAtMs)) {
+                android.util.Log.i("YY-SPEED", "连切模式：跳过慢轮，直接兜底门禁")
+            } else {
             var remaining = remoteCands.filter { it.id !in tried }
             var round = 0
             while (remaining.isNotEmpty() && round < 3) {
@@ -600,6 +695,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                         android.util.Log.i("YY-SPEED", "慢速补试成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
                         return
                     }
+                    // 快速连切竞态：本链已被更新的起播请求取代 → 整链静默退出
+                    if (supersededByNewerRequest(lastStartEpoch)) {
+                        android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（慢轮失败分支）")
+                        return
+                    }
                     // 同上：起播失败只清锁定直链，不判死；解析层/探测层才是失效的唯一证据源
                     SourceHealth.clearLock(context, link.id)
 
@@ -607,13 +707,23 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 remaining = remaining.filter { it.id !in race.finished }
             }
             slowRoundsRun = round
+            }
         }
 
         // ④ 兜底：音源1 已尝试且本轮解析/起播失败，就必须先试音源2，不能直接 autoSkip。
         // 跳切防误触交给 requestEpoch：同一首歌内快速操作只保留最后一次请求；
         // 换歌时旧歌的失败分支本身不会再进入当前播放状态。
-        val canFallback =
-            !autoSwitch || !hasScript || slowRoundsRun >= MIN_FALLBACK_ROUNDS
+        // v0.13.56：慢轮只是"探测层筛选"，探测失败 ≠ 起播失败（超时交给起播验证）。
+        // 候选真的一条都不剩，就允许进兜底——不需要等满 2 轮慢轮才放行，
+        // 避免弱网下慢轮把预算吃光、起播等待不足 800ms 被判失败而跳歌。
+        // 快速连切竞态守卫必须在**兜底门禁之前**：连发 NEXT 时旧链的失败分支会把
+        // "本地音频 B站兜底"连环触发（实测爱你不是两三天/如果有一天连续兜底）——
+        // 本链已被新请求取代就该静默退出，兜底只服务于"用户停留的当前曲"
+        if (supersededByNewerRequest(lastStartEpoch)) {
+            android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（兜底门禁前）")
+            return
+        }
+        val canFallback = fallbackGateDecision(autoSwitch, hasScript, tried.isEmpty(), slowRoundsRun)
         if (canFallback) {
             if (runCatching { playMvAudioFallback(music, startPosition) }.getOrDefault(false)) {
                 autoSkipFailCount = 0
@@ -635,6 +745,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         }
         android.util.Log.i("YY-SPEED", "全部候选失败，用时 ${System.currentTimeMillis() - bootT0}ms")
 
+        // 快速连切竞态守卫（2026-11-08）：本链已被更新的起播请求取代（新 NEXT/点歌接管）→
+        // 静默退出，不 autoSkip（新链负责）、不 exhausted（不误导"全部失效"）、不 stopAndClear
+        //（不清用户正在听的内容）
+        if (supersededByNewerRequest(lastStartEpoch)) {
+            android.util.Log.i("YY-SPEED", "本链已被更新的起播请求取代，静默退出（防连切连锁）")
+            return
+        }
+
         val reason = if (!hasScript) {
             "未导入音源脚本，请到「我的 → 音源管理」导入"
         } else {
@@ -646,13 +764,33 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             }
         }
 
-        PlayerController.stopAndClear()
         val autoSkipEnabled = runCatching { SettingsRepository.get(context).autoSkipOnError() }.getOrDefault(true)
+        // 瞬时抖动重试（自动切歌链全部失败的第一次，先延迟 2s 重走整条解析链再判死）：
+        // 网络瞬断/CDN 抖动常在几秒内恢复，"点播放重试就成功"（用户实测）即此场景。
+        // 每首只重试一次（jitterRetryUsed），重试仍失败才 autoSkip/exhausted。
+        if (jitterRetryDecision(jitterRetryUsed, autoSwitch, hasScript, rapidSwitching(System.currentTimeMillis(), lastSwitchAtMs))) {
+            // 快速连切竞态：已被新请求取代 → 不重试（新链负责）
+            if (supersededByNewerRequest(lastStartEpoch)) {
+                android.util.Log.i("YY-SPEED", "本链已被新请求取代，跳过抖动重试")
+                return
+            }
+            jitterRetryUsed = true
+            android.util.Log.i(
+                "YY-SPEED",
+                "全部候选失败，疑似瞬时抖动：2s 后自动重试一次「${music.songName}」",
+            )
+            kotlinx.coroutines.delay(2_000)
+            if (currentMusicId == musicId && !supersededByNewerRequest(lastStartEpoch)) { // 重试前没切走且未被取代
+                runCatching { play(musicId) }
+            }
+            return
+        }
         if (autoSkipEnabled && AutoSkipGuard.shouldSkip(autoSkipFailCount, PlaybackQueue.items.value.size)) {
             autoSkipFailCount++
             android.util.Log.i("YY-SKIP", "「${music.songName}」无可用音源，自动切换下一首（连续第 $autoSkipFailCount 首）")
             if (nextTrack()) return
         } else {
+            PlayerController.stopAndClear()
             autoSkipFailCount = 0
         }
         _nowPlaying.value = _nowPlaying.value.copy(
@@ -698,6 +836,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             author,
             0,
             info.durationMs.takeIf { it > 0 },
+        )
+        PlayerController.replaceCurrentMediaItem(
+            info.audioUrl,
+            title,
+            author,
+            info.durationMs.takeIf { it > 0 },
+            coverUrl,
         )
         if (PlaybackStartWaiter.wait(epoch, 2_500L)) {
             autoSkipFailCount = 0
@@ -892,6 +1037,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 music.durationMs,
                 music.coverUrl,
             )
+            PlayerController.replaceCurrentMediaItem(
+                "file://${localAudio.absolutePath}",
+                music.songName,
+                music.artistName,
+                music.durationMs,
+                music.coverUrl,
+            )
             if (startPosition > 0) PlayerController.seekTo(startPosition)
             if (PlaybackStartWaiter.wait(epoch, 2_500L)) {
                 _nowPlaying.value = _nowPlaying.value.copy(
@@ -912,6 +1064,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         android.util.Log.i("YY-SPEED", "B站兜底：直链成功 len=${info.audioUrl.length}")
         _nowPlaying.value = _nowPlaying.value.copy(switching = true)
         val epoch = PlayerController.playUrl(
+            info.audioUrl,
+            music.songName,
+            music.artistName,
+            null,
+            music.coverUrl,
+        )
+        PlayerController.replaceCurrentMediaItem(
             info.audioUrl,
             music.songName,
             music.artistName,
@@ -984,6 +1143,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         suspend fun awaitStartWithin(epoch: Int, deadlineAt: Long, idealMs: Long, minMs: Long): Boolean {
             val ms = budgetWithin(deadlineAt, idealMs, minMs) ?: return false
             if (PlaybackStartWaiter.wait(epoch, ms)) return true
+            // 空窗保护（v0.13.56）：若超时瞬间压根没有新起播尝试（epoch 不匹配），
+            // 说明 wait 期间状态没来得及进入"本次尝试"，此时立即判失败会误跳下一首；
+            // 给 500ms 空窗让 playUrl 的事件真正落到状态流上。
+            val st0 = PlayerController.state.value
+            if (st0.epoch != epoch) {
+                val grace0 = minOf(deadlineAt - System.currentTimeMillis(), 500L).coerceAtLeast(0L)
+                if (grace0 > 0 && PlaybackStartWaiter.wait(epoch, grace0)) return true
+            }
             // 慢连接宽限（用户报告"歌单的第一首歌很容易跳到第二首"，2026-11-01）：
             // 会话内首次播放要建 TCP+TLS 冷连接，理想窗（2.5s）内常常只完成握手还没缓冲出
             // 首包 → 被判超时 → autoSkip 下一首；而下一首因连接已预热秒起——于是"第一首
@@ -1011,6 +1178,31 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         /** 慢连接宽限判定（纯函数，便于单测）：仅当错误纪元匹配且仍在缓冲时放行 */
         fun grantSlowStartGrace(state: com.yinyue.player.player.PlayerUiState, epoch: Int): Boolean =
             state.epoch == epoch && state.buffering && !state.isPlaying
+
+        /**
+         * 兜底门禁判定（纯函数）：什么时候允许进 B站音轨兜底——
+         * 关闭自动切源 / 无脚本（音源1 无从解析）/ 候选一条不剩（不用等满 2 轮慢轮）/ 慢轮已跑满。
+         * v0.13.52 起候选为空也放行：避免弱网下慢轮吃光预算、起播等待不足 800ms 被判失败而跳歌。
+         */
+        fun fallbackGateDecision(autoSwitch: Boolean, hasScript: Boolean, noCandidatesLeft: Boolean, slowRoundsRun: Int): Boolean =
+            !autoSwitch || !hasScript || noCandidatesLeft || slowRoundsRun >= MIN_FALLBACK_ROUNDS
+
+        /** 瞬时抖动重试判定（纯函数）：自动切源且有脚本、非连切模式时，每曲一次的抖动重试才放行 */
+        fun jitterRetryDecision(retryUsed: Boolean, autoSwitch: Boolean, hasScript: Boolean, rapidSwitching: Boolean): Boolean =
+            !retryUsed && autoSwitch && hasScript && !rapidSwitching
+
+        /** 连切模式判定（纯函数）：3s 内连续切歌 → 竞速减半 + 跳过慢轮/宽限/抖动重试 */
+        fun rapidSwitching(nowMs: Long, lastSwitchAtMs: Long): Boolean =
+            lastSwitchAtMs > 0 && nowMs - lastSwitchAtMs < 3_000
+
+        /**
+         * 本链是否已被更新的起播请求取代（快速连切竞态，用户报告"快速切歌异常"，2026-11-08）：
+         * 连发 NEXT 时每个 nextTrack 都会重走解析链并递增起播纪元——旧链的等待超时/失败分支
+         * 与新链互相打架，产生连锁误判超时 + autoSkip 连锁。lastStartEpoch 由 playUrl/playMv
+         * 同步写入（比 state 刷新更即时），旧链在任何关键分支前检查并静默退出。
+         */
+        fun supersededByNewerRequest(myEpoch: Int): Boolean =
+            PlayerController.lastStartEpoch > myEpoch
 
         /** 宽限时长：剩余预算与 1.5s 取小、非负（预算耗尽即 0，绝不越过 TOTAL_BOOT_BUDGET_MS） */
         fun slowStartGraceMs(deadlineAt: Long, nowMs: Long): Long =

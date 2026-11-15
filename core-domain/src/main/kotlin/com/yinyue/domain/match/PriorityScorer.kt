@@ -65,8 +65,29 @@ object PriorityScorer {
      * 已确认翻唱之后，正是"原唱没有最高优先级"的来源。未知只是"还没证据"，不奖也不罚；
      * 一旦投票/人工确认出原唱结论，由 SearchDispatcher.enforceLinkCapsForEntity 刷新链接标记。
      */
-    fun score(qualityLevel: Int, isOriginal: Int, platform: String): Int =
-        (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight(platform)
+    fun score(qualityLevel: Int, isOriginal: Int, platform: String, songName: String? = null): Int =
+        (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight(platform) -
+            nonStandardPenalty(songName ?: "")
+
+    /**
+     * 非原版版本词惩罚（用户报告"还是有剪辑版/DJ版等各种非原版，可能时长一样但要降低优先级"，
+     * 2026-11-07）：歌名含 DJ 版/剪辑版/remix/铃声/伴奏等版本词的链接，即使被投票判为原唱、
+     * 时长与原版一致，也大概率不是录音室原版 → 降权。
+     * 惩罚 30 分：把"原唱高音质 141"压到 111（低于原唱无版本词的同/低音质档），
+     * 但仍高于翻唱（41），避免版本词误标时沉到翻唱之下。
+     * 判定独立于时长——与原版等长也不能证明是录音室原版。
+     */
+    /**
+     * 惩罚量级（用户 2026-11-08 强降级要求："只认经典原唱为最高优先级，其他乱七八糟版本
+     * 全部降级"）：80 分把"原唱 DJ版/剪辑版"压到 **任何经典原唱档位之下**（原唱 128K=121），
+     * 但保持略高于确认翻唱（41）——同歌手的改编版仍比他人翻唱可信。
+     * 同时 SourceOrdering 会把版本词命中的链接在**尝试顺序**里沉底到完整版之后（双保险）。
+     */
+    const val NON_STANDARD_PENALTY = 80
+
+    /** 非原版判定委托 [ClipNoiseDetector.isClipOrEdit]（单一词表，与 SourceOrdering 沉底同源） */
+    fun nonStandardPenalty(songName: String): Int =
+        if (ClipNoiseDetector.isClipOrEdit(songName)) NON_STANDARD_PENALTY else 0
 
     /** 打分（显式权重版，新增平台经注册表判定时用） */
 
@@ -94,8 +115,8 @@ object PriorityScorer {
         return (ref - dur) >= SHORT_ORIGIN_MIN_DIFF_MS && dur * 100 < ref * SHORT_ORIGIN_MAX_RATIO
     }
 
-    fun score(qualityLevel: Int, isOriginal: Int, sourceWeight: Int): Int =
-        (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight
+    fun score(qualityLevel: Int, isOriginal: Int, sourceWeight: Int, songName: String? = null): Int =
+        (if (isOriginal > 0) 100 else 0) + qualityLevel * 10 + sourceWeight - nonStandardPenalty(songName ?: "")
 
     /** 排序比较器键：(score, scriptPriority, responseTimeMs) 降/降/升 */
     fun <T> comparator(

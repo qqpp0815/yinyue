@@ -3,6 +3,7 @@ package com.yinyue.player.domain.play
 import android.content.Context
 import com.yinyue.player.data.db.AppDatabase
 import com.yinyue.player.data.db.entity.CacheState
+import com.yinyue.player.player.cache.MusicCache
 import com.yinyue.player.script.ScriptManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,10 +40,21 @@ object SourcePreflight {
     private var job: Job? = null
 
     /** 搜索完成后调用；会取消上一轮预热 */
-    fun warmUp(context: Context, musicIds: List<Long>) {
+    fun warmUp(context: Context, musicIds: List<Long>) = warmUp(context, musicIds, precacheFirst = false)
+
+    /**
+     * 预热入口。precacheFirst=true（warmNext 专用）：锁定直链后把**第一首**的音频前 1MB
+     * 预写进 SimpleCache——车机弱网下播到下一首时命中缓存前缀，不再现"下一首卡顿"。
+     * 预缓存在起播成功 15s 后才执行（当前曲缓冲已满 30s，让富余带宽干活，不抢播放带宽）。
+     */
+    fun warmUp(context: Context, musicIds: List<Long>, precacheFirst: Boolean) {
         val app = context.applicationContext
         job?.cancel()
         job = scope.launch {
+            if (precacheFirst) {
+                // 弱网保护：起播成功后先让当前曲把缓冲拉满，再预缓存下一首
+                kotlinx.coroutines.delay(15_000)
+            }
             val db = AppDatabase.get(app)
             val manager = ScriptManager.get(app)
             val scripts = manager.enabledScripts()
@@ -63,11 +75,13 @@ object SourcePreflight {
             val semaphore = Semaphore(CONCURRENCY)
             val ids = musicIds.take(MAX_SONGS)
             coroutineScope {
-                ids.forEach { id ->
+                ids.forEachIndexed { index, id ->
                     launch {
                         semaphore.withPermit {
                             // 单首失败不影响其它歌（弱网/单源失效很常见）
-                            runCatching { warmOne(db, resolver, priorities, id) }
+                            runCatching {
+                                warmOne(app, db, resolver, priorities, id, precache = precacheFirst && index == 0)
+                            }
                         }
                     }
                 }
@@ -77,10 +91,12 @@ object SourcePreflight {
 
     /** 单首预热：优先复用锁定直链，否则按源序逐条解析并锁定第一条可用源 */
     private suspend fun warmOne(
+        app: android.content.Context,
         db: AppDatabase,
         resolver: MusicUrlResolver,
         priorities: Map<String, Int>,
         musicId: Long,
+        precache: Boolean = false,
     ) {
         val music = db.musicDao().findById(musicId) ?: return
         val links = SourceOrdering.ordered(
@@ -102,6 +118,17 @@ object SourcePreflight {
         }
         if (candidate != null) {
             writeDefaultSource(db, music, candidate)
+            if (precache) {
+                // 车机弱网预缓存（用户 2026-11-08）：锁定直链后预读前 1MB 进 SimpleCache，
+                // 播到该曲时命中缓存前缀 → 秒起 + 已缓冲部分不依赖网络。失败静默。
+                runCatching {
+                    val resolved = MusicUrlResolver.get(app).resolve(candidate, music) ?: return@runCatching
+                    if (resolved.url.isBlank()) return@runCatching
+                    val ok = AudioPrecacher.precache(app, resolved.url)
+                    android.util.Log.i("YY-WARM", "预缓存「${music.songName}」: ${if (ok) "完成" else "未完成"}")
+                    if (ok) MusicCache.registerKey(musicId, resolved.url)
+                }
+            }
         }
     }
 
@@ -139,6 +166,6 @@ object SourcePreflight {
             i++
             scanned++
         }
-        if (nextIds.isNotEmpty()) warmUp(context, nextIds)
+        if (nextIds.isNotEmpty()) warmUp(context, nextIds, precacheFirst = true)
     }
 }

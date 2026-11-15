@@ -36,7 +36,7 @@ import com.yinyue.player.data.db.entity.UserScriptEntity
         PlayRecord::class,
         SearchHistory::class,
     ],
-    version = 6, // v4: artistKey；v5: musicInfoJson + 锁定直链四列（起播不再补搜/取链）
+    version = 7, // v4: artistKey；v5: musicInfoJson + 锁定直链四列；v6: durationMs；v7: blacklisted
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -94,6 +94,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v6 → v7：audio_link 增加 blacklisted（一键拉黑，永久过滤） */
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE audio_link ADD COLUMN blacklisted INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -104,9 +111,9 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "yinyue.db",
                 )
-                    // v3：user_script 三列；v4：audio_link.artistKey；v5：audio_link 元数据+锁定直链。
+                    // v3：user_script 三列；v4：audio_link.artistKey；v5：audio_link 元数据+锁定直链；v6：durationMs；v7：blacklisted。
                     // 必须走真迁移——重建会连"用户导入的脚本 / 歌单 / 实体"一起清掉
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration() // 兜底：未覆盖的变更才重建（缓存可重下）
                     .build().also { instance = it }
             }

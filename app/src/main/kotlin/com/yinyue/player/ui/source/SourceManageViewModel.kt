@@ -130,16 +130,11 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 一键导入内置活跃源；同 URL 已导入则跳过 */
+    /** 一键导入内置活跃源：同 URL 重复导入交给 importFromUrl 的同名替换/内容相同拒绝处理（对齐"新替换老"） */
     fun importCurated(source: CuratedSource) {
         viewModelScope.launch {
             _state.value = _state.value.copy(message = "正在下载「${source.title}」…")
             try {
-                val existing = db.userScriptDao().allOnce()
-                if (existing.any { it.sourceUrl == source.url }) {
-                    _state.value = _state.value.copy(message = "「${source.title}」已导入，无需重复")
-                    return@launch
-                }
                 val result = scriptManager.importFromUrl(source.url)
                 _state.value = _state.value.copy(
                     message = importMessage(result).replace(
@@ -188,7 +183,7 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
     /** 检查更新：比对远端内容；有变化则弹确认框（不静默替换） */
     fun checkUpdate(id: String) {
         viewModelScope.launch {
-            val name = db.userScriptDao().findById(id)?.name ?: "脚本"
+            val name = scriptManager.meta(id)?.name ?: "脚本"
             _state.value = _state.value.copy(busyId = id, message = "检查更新中…")
             when (val r = scriptManager.checkUpdate(id)) {
                 is ScriptManager.ScriptUpdateResult.UpToDate ->

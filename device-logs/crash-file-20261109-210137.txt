@@ -1,0 +1,4 @@
+﻿cache
+code_cache
+databases
+files

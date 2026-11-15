@@ -437,6 +437,22 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
 
     suspend fun get(id: String): UserScriptEntity? = db.userScriptDao().findById(id)
 
+    /** 元数据视图（无脚本全文）：列表/展示/检查更新等不需要全文的场景用，防大行 CursorWindow 溢出 */
+    suspend fun meta(id: String): UserScriptEntity? = db.userScriptDao().findMetaById(id)
+
+    /**
+     * 脚本变更收口（候选 4，2026-11-08）：库写由 [change] 负责，快照/缓存失效统一在此——
+     * 新代码一律走本入口，不再手工"改库 + refreshScriptsSnapshot + platformPriorityCache=null"三连
+     * （散布 7 处的旧样板漏一处即热路径脏读）。存量 7 处暂保持行为等价，逐步迁移。
+     */
+    suspend fun <T> mutate(id: String, change: suspend (UserScriptEntity) -> T): T? {
+        val meta = db.userScriptDao().findMetaById(id) ?: return null
+        val result = change(meta)
+        refreshScriptsSnapshot()
+        platformPriorityCache = null
+        return result
+    }
+
     /**
      * 取已加载引擎（无则懒加载；禁用/加载失败的脚本返回 null）。
      * 加载失败的脚本进入冷却期：自禁用/损坏的脚本每次都要等满 12s 超时，若不加冷却，

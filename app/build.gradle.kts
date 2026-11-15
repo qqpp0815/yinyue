@@ -1,4 +1,4 @@
-﻿plugins {
+plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -13,8 +13,8 @@ android {
         applicationId = "com.yinyue.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 92
-        versionName = "0.13.54"
+        versionCode = 102
+        versionName = "0.13.64"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -29,10 +29,10 @@ android {
     }
     buildFeatures {
         compose = true
-        buildConfig = true // 銆屽叧浜庛€嶉〉锟?BuildConfig.VERSION_NAME锛岄伩鍏嶇増鏈彿鍐欐
+        buildConfig = true // 闂侀潧妫楅懟顖炲矗瑜庣粋宥嗘償濞戞帒浜剧€广儱顦埀顒€顦甸弫?BuildConfig.VERSION_NAME闂佹寧绋戦惌鍌涘閳哄懎绀傜€广儱娲ら。濂告煛閸偄澧憸鏉挎健瀹曟ê鈻庨幇闈涘Г
     }
 
-    // APK 浜х墿鍛藉悕锛氳蒋浠跺悕锟?+ 鐗堟湰鍙凤紙锟?Manifest 锟?android:label 淇濇寔涓€鑷达級
+    // APK 婵炲瓨绫傞崨顓涙寘闂佸憡绋栧Λ鍕箖閺囥垺鏅慨妯虹枃閹奉偄霉閻樼儤纭鹃柟顔芥礋閺?+ 闂佺粯顨呴悧濠傦耿娴兼潙鐭楅柛鎴欏€楃粈鍕煥?Manifest 闂?android:label 婵烇絽娲︾换鍐偓鍨⒐缁嬪鍩€椤掑嫭鍤婇弶鍫濆⒔缁€?
     applicationVariants.all {
         outputs.all {
             (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl)
@@ -59,15 +59,14 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
-    implementation("androidx.lifecycle:lifecycle-process:2.8.6") // 鍓嶅悗鍙板垽瀹氾紙鍚庡彴闄嶇骇鐪佹祦锟?
+    implementation("androidx.lifecycle:lifecycle-process:2.8.6") // 前后台判定（后台降级省流）
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
-    implementation("io.coil-kt:coil-compose:2.7.0") // 灏侀潰/澶村儚鍥剧墖鍔犺浇
-
+    implementation("io.coil-kt:coil-compose:2.7.0") // 封面/头像加载
     val media3Version = "1.4.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
-    implementation("androidx.media3:media3-ui:$media3Version") // PlayerView锛圡V 瑙嗛鐢婚潰锟?
+    implementation("androidx.media3:media3-ui:$media3Version") // PlayerView（MV 视频画面）
     val roomVersion = "2.7.2"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")

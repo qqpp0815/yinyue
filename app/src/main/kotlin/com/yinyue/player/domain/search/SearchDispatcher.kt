@@ -351,6 +351,8 @@ class SearchDispatcher private constructor(private val context: Context) {
                             sourceWeight = com.yinyue.domain.match.PriorityScorer.audioSourceWeight(t.platform) {
                                 SourceRegistry.get(it) != null
                             },
+                            // 非原版版本词（DJ版/剪辑版等）降权（用户报告，2026-11-07）
+                            songName = t.songName,
                         ),
                         cacheState = CacheState.REMOTE,
                     ),
@@ -381,10 +383,11 @@ class SearchDispatcher private constructor(private val context: Context) {
                 ),
             )
         }
-        return results.sortedWith(
-            compareByDescending<SongResult> { r -> r.audioLinks.any { it.cacheState == CacheState.LOCAL } }
-                .thenByDescending { r -> r.audioLinks.maxOfOrNull { it.priorityScore } ?: 0 },
-        )
+        // 搜索结果排序（2026-11-08 口径分离）：**链接相关度分优先**（原唱/音质/版本词惩罚），
+        // 本地缓存**不跨实体提升**——实测：有本地缓存的儿歌《勇气大爆发》压过搜索相关度最高的
+        // 《勇气》（用户点第一首听到儿歌）。缓存优先只在"最近播放/我的"入口有意义；
+        // 同一实体组内缓存版仍自然靠前（listByMusicOrdered 的实体内排序不变）。
+        return results.sortedByDescending { r -> r.audioLinks.maxOfOrNull { it.priorityScore } ?: 0 }
     }
 
     /**
@@ -512,6 +515,10 @@ class SearchDispatcher private constructor(private val context: Context) {
                 sourceWeight = com.yinyue.domain.match.PriorityScorer.audioSourceWeight(l.platform) {
                     SourceRegistry.get(it) != null
                 },
+                // 非原版版本词降权：必须用**链接自己的标题**（musicInfoJson 里的歌名，如
+                // "勇气 (DJ版)"），不能用实体歌名（"勇气"）——实体名不含版本词，重算会把
+                // DJ版/剪辑版惩罚洗掉，这正是"原唱DJ/原唱剪辑排前面"的机制（2026-11-08 用户报告）
+                songName = com.yinyue.player.domain.play.SourceOrdering.displayTitle(l),
             )
             if (recomputed != l.priorityScore) {
                 db.audioLinkDao().updatePriorityScore(l.id, recomputed)
@@ -620,6 +627,7 @@ class SearchDispatcher private constructor(private val context: Context) {
                                 com.yinyue.domain.normalize.NameCleaner.coreKey(t.artistName), artistVotes,
                             ),
                             t.platform,
+                            songName = t.songName,
                         ),
                         responseTimeMs = null,
                     ),

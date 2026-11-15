@@ -36,6 +36,11 @@ object SourceHealth {
         val dao = AppDatabase.get(context).audioLinkDao()
         dao.updateResolved(linkId, null, null, null, null)
         dao.updateCacheState(linkId, CacheState.EXPIRED)
+        // 失效驱动的会话缓存淘汰（候选 3，2026-11-08）：陈旧直链立即移出会话缓存，
+        // 不再驻留（此前缓存永不淘汰，同一首歌行为随缓存温度漂移）
+        dao.findById(linkId)?.let { link ->
+            MusicUrlResolver.evictResolved(link.platform, link.remoteTrackId, link.id)
+        }
     }
 
     /**

@@ -84,6 +84,40 @@ object PlayerController {
     private var controller: MediaController? = null
     private var connected = false
 
+    /**
+     * 车机 focus 乱序保护（用户报告"车机下一首后暂停，需要点播放才能恢复"，2026-11-07）：
+     * NEXT 切歌瞬间，车载系统迟到的 AUDIO_FOCUS_LOSS 事件会把刚起播的新歌误暂停。
+     * 切歌后 3s 窗口内的 focus-loss 自动恢复播放（每次起播最多恢复 2 次，防循环）；
+     * 窗口外的 focus loss（电话/导航真抢占）不干预。
+     */
+    @Volatile private var playStartedAtMs = 0L
+    @Volatile private var focusLossResumes = 0
+
+    /**
+     * 最近一次起播请求的纪元（playUrl/playMv 内同步写入）。
+     * 供切源状态机判断"本链是否已被更新的起播请求取代"——快速连切时旧链的等待/失败分支
+     * 必须静默退出，否则与新链互相打架产生连锁误判超时+autoSkip（用户报告"快速切歌异常"，2026-11-08）。
+     */
+    @Volatile var lastStartEpoch: Int = 0
+        private set
+
+    private fun maybeResumeFromFocusLoss(reason: Int) {
+        if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) return
+        val since = System.currentTimeMillis() - playStartedAtMs
+        if (since in 0..3_000 && focusLossResumes < 2) {
+            focusLossResumes++
+            android.util.Log.w("YY-FOCUS", "切歌后 ${since}ms 的 focus loss，自动恢复播放（第 $focusLossResumes 次）")
+            scope.launch {
+                kotlinx.coroutines.delay(800)
+                onMain {
+                    controller?.takeIf {
+                        it.playbackState != Player.STATE_IDLE && !it.isPlaying
+                    }?.play()
+                }
+            }
+        }
+    }
+
     fun connect(context: Context) {
         if (connected) return
         connected = true
@@ -100,6 +134,9 @@ object PlayerController {
             c.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _state.value = _state.value.copy(isPlaying = isPlaying)
+                }
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    maybeResumeFromFocusLoss(reason)
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     android.util.Log.i(
@@ -182,12 +219,20 @@ object PlayerController {
         seekHold.reset()
         _position.value = 0
         com.yinyue.player.domain.play.PlaybackQueue.setCurrentCover(coverUrl)
+        playStartedAtMs = System.currentTimeMillis()
+        focusLossResumes = 0
+        lastStartEpoch = epoch
         onMain {
             val c = controller ?: return@onMain
             _state.value = _state.value.copy(
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
             )
-            c.setMediaItem(PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl))
+            val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
+            if (c.mediaItemCount > 0) {
+                c.replaceMediaItem(c.currentMediaItemIndex, item)
+            } else {
+                c.setMediaItem(item)
+            }
             c.prepare()
             c.play()
         }
@@ -208,15 +253,15 @@ object PlayerController {
         seekHold.reset()
         _position.value = startPositionMs.coerceAtLeast(0)
         com.yinyue.player.domain.play.PlaybackQueue.setCurrentCover(coverUrl)
+        playStartedAtMs = System.currentTimeMillis()
+        focusLossResumes = 0
+        lastStartEpoch = epoch
         onMain {
             val c = controller ?: return@onMain
             _state.value = _state.value.copy(
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
             )
-            val extras = android.os.Bundle().apply {
-                putString("videoUrl", videoUrl ?: "")
-                if (durationMs != null && durationMs > 0) putLong("durationMs", durationMs)
-            }
+            val extras = MvPlaybackRequest(videoUrl, durationMs).toExtras()
             val item = MediaItem.Builder()
                 .setUri(audioUrl)
                 .setMimeType(androidx.media3.common.MimeTypes.AUDIO_MP4)
@@ -228,7 +273,13 @@ object PlayerController {
                 )
                 .setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build())
                 .build()
-            if (startPositionMs > 0) c.setMediaItem(item, startPositionMs) else c.setMediaItem(item)
+            if (c.mediaItemCount > 0) {
+                c.replaceMediaItem(c.currentMediaItemIndex, item)
+            } else if (startPositionMs > 0) {
+                c.setMediaItem(item, startPositionMs)
+            } else {
+                c.setMediaItem(item)
+            }
             c.prepare()
             c.play()
         }
@@ -268,10 +319,23 @@ object PlayerController {
         val c = controller ?: return@onMain
         _state.value = _state.value.copy(epoch = nextEpoch())
         c.stop()
-        c.clearMediaItems()
         seekHold.reset()
         _position.value = 0
         _state.value = _state.value.copy(isPlaying = false, durationMs = 0, currentUrl = null)
+    }
+
+    fun replaceCurrentMediaItem(
+        url: String,
+        title: String? = null,
+        artist: String? = null,
+        durationMs: Long? = null,
+        coverUrl: String? = null,
+    ) = onMain {
+        val c = controller ?: return@onMain
+        if (c.mediaItemCount == 0) return@onMain
+        val index = c.currentMediaItemIndex
+        val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
+        runCatching { c.replaceMediaItem(index, item) }
     }
 
     /**

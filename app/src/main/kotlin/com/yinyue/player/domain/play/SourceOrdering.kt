@@ -14,15 +14,42 @@ import com.yinyue.domain.match.PriorityScorer
  */
 object SourceOrdering {
 
+    /** 链接展示名（关键词过滤依据）：优先取锁定/元数据里的歌名，其次兜底远程曲目 id */
+    fun displayTitle(link: AudioLink): String {
+        val json = link.musicInfoJson
+        if (!json.isNullOrBlank()) {
+            runCatching {
+                val obj = org.json.JSONObject(json)
+                val name = obj.optString("songName").takeIf { it.isNotBlank() }
+                    ?: obj.optString("name").takeIf { it.isNotBlank() }
+                if (name != null) return name
+            }
+        }
+        return link.remoteTrackId
+    }
+
+    /**
+     * 链接排序。
+     * @param includeBlacklisted 弹层显示用：true 时被拉黑的行**保留并沉底**（带"已拉黑"标记
+     * 与解除按钮）；false（默认，起播/切源候选）拉黑行直接过滤——用户报告"拉黑后再进切源
+     * 界面没有发现被拉黑的源"（2026-11-08），弹层需要显示拉黑行供解除，故拆分两种口径。
+     */
     fun ordered(
         links: List<AudioLink>,
         platformPriority: Map<String, Int>,
         localFileExists: (AudioLink) -> Boolean,
+        includeBlacklisted: Boolean = false,
     ): List<AudioLink> {
         // 组内"完整原唱参考时长"：取原唱链接中的最长时长；无原唱时长时退化为全部链接最长
         val referenceMs = links.filter { it.originTag > 0 }.mapNotNull { it.durationMs }.maxOrNull()
             ?: links.mapNotNull { it.durationMs }.maxOrNull()
-        return links.sortedWith(
+        // ① 用户拉黑：候选口径直接移出（起播/切源永远不尝试，除非手动点击解除）；
+        //    显示口径保留但**沉底**（排序后附加），让用户能看到并解除
+        val unblocked = links.filterNot { it.blacklisted }
+        val blacklistedRows = if (includeBlacklisted) links.filter { it.blacklisted } else emptyList()
+        // ② 剪辑/DJ/改编版识别：命中关键词的链接沉底到"完整版之后、翻唱之前"
+        val (clean, clip) = unblocked.partition { !com.yinyue.domain.match.ClipNoiseDetector.isClipOrEdit(displayTitle(it)) }
+        val ordered = clean.sortedWith(
             compareByDescending<AudioLink> { platformPriority[it.platform] ?: Int.MIN_VALUE }
                 .thenByDescending { PriorityScorer.sourceTier(isManual(it), localFileExists(it)) }
                 // origin tier: original links above cover/unknown
@@ -34,6 +61,14 @@ object SourceOrdering {
                 .thenBy { it.responseTimeMs ?: Long.MAX_VALUE }
                 .thenBy { it.id },
         )
+        val clipOrdered = clip.sortedWith(
+            compareByDescending<AudioLink> { if (it.originTag > 0) 1 else 0 }
+                .thenByDescending { it.priorityScore }
+                .thenBy { it.id },
+        )
+        // 拉黑行沉底（仅显示口径）：永远排在全部可用行之后
+        val blacklistedOrdered = blacklistedRows.sortedBy { it.id }
+        return ordered + clipOrdered + blacklistedOrdered
     }
 
     fun isManual(link: AudioLink): Boolean = link.platform == "local"

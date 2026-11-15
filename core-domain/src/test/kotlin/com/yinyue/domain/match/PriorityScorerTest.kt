@@ -174,3 +174,42 @@ class PriorityScorerTest {
         assertFalse(PriorityScorer.isShortOriginal(fullOriginal.o, fullOriginal.dur, 300_000L))
     }
 }
+
+class ClipNoiseDetectorTest {
+    @Test
+    fun `DJ版剪辑Remix命中`() {
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 DJ版"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 (DJ版)"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 Remix"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 剪辑版"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 现场版"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 伴奏"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 live"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("红昭愿 DJ"))
+    }
+
+    @Test
+    fun `正常完整版与纯DJ词不误伤`() {
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit("红昭愿"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("晴天 (Live版)"))
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit(null))
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit(""))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("晴天 Live")) // 裸 live 也命中
+    }
+
+    @Test
+    fun `DJ 作为独立完整词命中`() {
+        // "DJ" 单独出现在标题（如 "DJ" 单曲）也应识别为 DJ 版
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("DJ"))
+    }
+
+    @Test
+    fun `真实酷狗标题不误伤完整版`() {
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit("勇气"))
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit("勇气 (CCTV音乐频道)"))
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit("勇气 (2025 Remastered)"))
+        org.junit.Assert.assertFalse(ClipNoiseDetector.isClipOrEdit("勇气 (雷鬼版)"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("勇气 (Live)"))
+        org.junit.Assert.assertTrue(ClipNoiseDetector.isClipOrEdit("勇气 (2009台北新年城跨年晚会现场)"))
+    }
+}

@@ -87,6 +87,7 @@ fun PlayerScreen(onBack: () -> Unit) {
     var isFavorite by remember(now.musicId) { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
     var showSources by remember { mutableStateOf(false) }
+    val appCtx = androidx.compose.ui.platform.LocalContext.current
 
     if (showQueue) {
         QueueSheet(onDismiss = { showQueue = false })
@@ -188,6 +189,22 @@ fun PlayerScreen(onBack: () -> Unit) {
                                 },
                             )
                         }
+                    }
+                    // 拉黑当前音源（用户要求"拉黑按钮应该在播放界面"，2026-11-08）：
+                    // 点击直接拉黑（用户确认此位置不易点错，不需要确认弹窗）+ 自动切下一首；弹层里可解除
+                    if (now.playingLinkId != null && !now.switching) {
+                        Text(
+                            "拉黑此音源",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = YinYueColors.Red,
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .clickable {
+                                    now.playingLinkId?.let {
+                                        com.yinyue.player.domain.play.PlaybackCoordinator.get(appCtx).blacklistLink(it)
+                                    }
+                                },
+                        )
                     }
                 }
                 Spacer(Modifier.size(48.dp))
@@ -579,6 +596,9 @@ private fun SourceSheet(musicId: Long, onDismiss: () -> Unit) {
                 links = db.audioLinkDao().listByMusicOrdered(musicId),
                 platformPriority = priorities,
                 localFileExists = { l -> l.localPath?.let { p -> java.io.File(p).exists() } == true },
+                // 弹层显示口径：被拉黑的源保留并沉底（带"已拉黑"标记与解除按钮），
+                // 起播/切源候选仍由 SourceOrdering 默认口径过滤（用户报告拉黑后源消失无法解除，2026-11-08）
+                includeBlacklisted = true,
             )
             defaultKey = db.musicDao().findById(musicId)?.defaultSourceId
         }
@@ -598,12 +618,15 @@ private fun SourceSheet(musicId: Long, onDismiss: () -> Unit) {
                     val expired = link.cacheState == com.yinyue.player.data.db.entity.CacheState.EXPIRED
                     // 按链接 id 判定"播放中"：只比平台会把同平台的多条链接全部标成播放中（用户实测 3 条 kw 全标）
                     val isCurrent = !now.switching && now.playingLinkId == link.id
-                    // 该链接的歌手与实体歌手不一致 = 他人翻唱（默认不自动播放）
-                    val isCover = link.artistKey.isNotBlank() &&
+                    // 该链接的歌手与实体歌手不一致 = 他人翻唱（默认不自动播放）。
+                    // 以 originTag 投票结论优先（kw 链接的 artistKey 是拼音、实体是中文，
+                    // coreKey 直接比对会误标"翻唱"——投票/裁决已把拼音与中文归到同一歌手）
+                    val isCover = link.originTag <= 0 && link.artistKey.isNotBlank() &&
                         now.artistName.isNotBlank() &&
                         com.yinyue.domain.normalize.NameCleaner.coreKey(link.artistKey) !=
                         com.yinyue.domain.normalize.NameCleaner.coreKey(now.artistName)
                     val isDefault = defaultKey == "${link.platform}:${link.remoteTrackId}"
+                    val isBlacklisted = link.blacklisted
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -657,18 +680,40 @@ private fun SourceSheet(musicId: Long, onDismiss: () -> Unit) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                if (isBlacklisted) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "已拉黑",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = YinYueColors.Red,
+                                    )
+                                }
                             }
                             Text(
-                                when (link.cacheState) {
-                                    com.yinyue.player.data.db.entity.CacheState.LOCAL -> "本地缓存 · 优先播放"
-                                    com.yinyue.player.data.db.entity.CacheState.EXPIRED -> "已失效"
+                                when {
+                                    isBlacklisted -> "已拉黑 · 自动播放不会再用"
+                                    link.cacheState == com.yinyue.player.data.db.entity.CacheState.LOCAL -> "本地缓存 · 优先播放"
+                                    link.cacheState == com.yinyue.player.data.db.entity.CacheState.EXPIRED -> "已失效"
                                     else -> "在线"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (expired) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        if (!expired) {
+                        if (isBlacklisted) {
+                            androidx.compose.material3.TextButton(onClick = {
+                                scope.launch {
+                                    com.yinyue.player.domain.play.PlaybackCoordinator.get(appContext).unblacklistLink(link.id)
+                                    links = links.map { if (it.id == link.id) it.copy(blacklisted = false) else it }
+                                }
+                            }) { Text("解除拉黑", style = MaterialTheme.typography.labelSmall) }
+                        } else if (!expired) {
+                            androidx.compose.material3.TextButton(onClick = {
+                                scope.launch {
+                                    com.yinyue.player.domain.play.PlaybackCoordinator.get(appContext).blacklistLink(link.id)
+                                    links = links.map { if (it.id == link.id) it.copy(blacklisted = true) else it }
+                                }
+                            }) { Text("拉黑", style = MaterialTheme.typography.labelSmall, color = YinYueColors.Red) }
                             androidx.compose.material3.TextButton(onClick = {
                                 scope.launch {
                                     com.yinyue.player.domain.play.PlaybackCoordinator.get(appContext)

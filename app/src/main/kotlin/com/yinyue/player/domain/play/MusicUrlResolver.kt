@@ -354,6 +354,21 @@ class MusicUrlResolver private constructor(private val context: Context) {
 
         fun clearComboCache() = comboCache.clear()
 
+        /**
+         * 失效驱动的会话缓存淘汰（候选 3，2026-11-08）：直链确认失效后立即从会话缓存移除，
+         * 避免陈旧直链驻留——此前缓存永不淘汰，同一首歌的行为随会话历史漂移
+         * （artistKey 校验冷缓存放行/热缓存拦截），且陈旧直链导致起播慢/失败。
+         * 由 SourceHealth.markExpired（解析明确失败）调用。
+         */
+        fun evictResolved(platform: String, remoteTrackId: String, linkId: Long) {
+            rawCache[platform]?.let { inner ->
+                if (inner.containsKey(remoteTrackId)) {
+                    rawCache[platform] = inner.toMutableMap().apply { remove(remoteTrackId) }
+                }
+            }
+            comboCache.remove(linkId)
+        }
+
         fun invalidateCombo(linkId: Long) {
             comboCache.remove(linkId)
         }
