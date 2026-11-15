@@ -11,7 +11,8 @@ object ClipNoiseDetector {
         "\u8bd5\u542c", "\u62a2\u5148\u7248", "\u73b0\u573a", "\u6f14\u5531\u4f1a", "\u4f34\u594f",
         "\u7eaf\u97f3\u4e50", "\u4e50\u5668", "\u94a2\u7434\u7248", "\u5409\u4ed6\u7248",
         "\u6162\u6447", "\u70b8\u573a", "\u6d17\u8111", "\u4e32\u70e7", "\u94c3\u58f0",
-        "\u6296\u97f3\u7248", "\u7f51\u7ea2\u7248", "\u7ffb\u81ea", "\u7ffb\u5531",
+        "\u6296\u97f3\u7248", "\u7f51\u7ea2\u7248", "\u7ffb\u81ea", "\u7ffb\u5531", "\u542c\u6b4c\u7248", "\u542c\u6b4c",
+        "\u7a7a\u7075\u9f13", "\u7a7a\u7075\u7248",
     )
 
     private val CHINESE_PHRASES_SECOND_PASS = listOf(

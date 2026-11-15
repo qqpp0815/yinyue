@@ -259,15 +259,12 @@ class QueueAwarePlayer(
     private val currentIndex: Int get() = currentMediaItemIndex
 
     override fun setMediaItem(mediaItem: MediaItem) {
-        // live URI 权威更新：playUrl 设置的真实直链，供队列同步搬运（不得用旧 live 项的 URI）
+        // live URI 权威更新：playUrl 设置的真实直链，供队列同步搬运
+        //（旧实现从"旧 live 项"读 URI 搬运——切歌时把上一首直链盖到新歌上，
+        // 用户实测"界面如愿、听到山水之间"；pendingLiveUri 修复后同步安全）
         pendingLiveUri = liveUriOf(mediaItem)
         wrappedPlayer.setMediaItem(mediaItem)
-        // 不在此处 syncDelegatePlaylist（2026-11-15 修"切歌播回上一首"）：
-        // wrappedPlayer 刚设置的直链 item 是权威状态；主动同步会与 wrappedPlayer 状态
-        // 竞争——sync 读到的应用队列快照（CarPlaylistSync 占位/数量）可能滞后，
-        // 全量重建会把刚设置的直链覆盖为 blank 占位 → blank 窗口 → play() 的
-        // blank 检测触发 playQueueItemAt → 新起播链 → 无限循环（用户实测 100% 复现）。
-        // 队列变化由 init 的 combine collect 触发同步（live URI 用 pendingLiveUri）。
+        syncDelegatePlaylist(CarPlaylistSync.mediaItems(queue.items.value), queue.currentIndex.value)
     }
 
     override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {

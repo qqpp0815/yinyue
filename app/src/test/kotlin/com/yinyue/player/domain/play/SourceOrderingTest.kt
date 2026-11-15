@@ -78,25 +78,28 @@ class SourceOrderingTest {
 
 
     @Test
-    fun `full original ranks above short clip and cover regardless of quality`() {
-        // 完整原唱 320K（score 131）必须排在剪辑原唱无损（score 141）之前
+    fun `full original ranks above cover while short clip excluded from candidates`() {
+        // 2026-11-15 新口径：时长不对的短剪辑从起播候选中剔除（宁缺毋滥），
+        // 完整原唱 320K（131）+ 翻唱（41）保留
         val links = listOf(
             link(1, "kw", score = 141, originTag = 1, durationMs = 173_000), // clip
             link(2, "kg", score = 131, originTag = 1, durationMs = 202_000), // full
             link(3, "mg", score = 41, originTag = 0, durationMs = 202_000),  // cover
         )
-        val ordered = SourceOrdering.ordered(links, mapOf("kw" to 1, "kg" to 1, "mg" to 1), noLocal)
-        assertEquals(listOf(2L, 1L, 3L), ordered.map { it.id })
+        val prio = mapOf("kw" to 1, "kg" to 1, "mg" to 1)
+        assertEquals(listOf(2L, 3L), SourceOrdering.ordered(links, prio, noLocal).map { it.id })
+        // 弹层显示口径（includeBlacklisted=true）：短剪辑沉底保留可见
+        val sheet = SourceOrdering.ordered(links, prio, noLocal, includeBlacklisted = true)
+        assertEquals(listOf(2L, 3L, 1L), sheet.map { it.id })
     }
 
     @Test
-    fun `clip only is not demoted without a longer original reference`() {
-        // 组内只有一条原唱（无更长参考）时不应武断降级；翻唱仍排后
+    fun `sub-90s clip-only original excluded from candidates`() {
+        // 2026-11-15 新口径：80s < 90s 绝对阈值 → 视为剪辑，候选剔除；翻唱保留
         val links = listOf(
             link(1, "kw", score = 121, originTag = 1, durationMs = 80_000),
             link(2, "kg", score = 41, originTag = 0, durationMs = 202_000),
         )
-        val ordered = SourceOrdering.ordered(links, mapOf("kw" to 1, "kg" to 1), noLocal)
-        assertEquals(listOf(1L, 2L), ordered.map { it.id })
+        assertEquals(listOf(2L), SourceOrdering.ordered(links, mapOf("kw" to 1, "kg" to 1), noLocal).map { it.id })
     }
 }

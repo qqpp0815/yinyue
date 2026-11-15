@@ -47,8 +47,16 @@ object SourceOrdering {
         //    显示口径保留但**沉底**（排序后附加），让用户能看到并解除
         val unblocked = links.filterNot { it.blacklisted }
         val blacklistedRows = if (includeBlacklisted) links.filter { it.blacklisted } else emptyList()
-        // ② 剪辑/DJ/改编版识别：命中关键词的链接沉底到"完整版之后、翻唱之前"
-        val (clean, clip) = unblocked.partition { !com.yinyue.domain.match.ClipNoiseDetector.isClipOrEdit(displayTitle(it)) }
+        // ② 时长不对的剪辑版（短原唱）【2026-11-15 用户报告"都是剪辑版，时间长短都不对，
+        //    优先级最高"】：**候选口径直接剔除**（原曲全失效时短剪辑顶上，听到的时长不对；
+        //    宁缺毋滥，与"只认经典原唱，其他乱七八糟版本全部降级"同一原则）；
+        //    显示口径**沉底保留**（排在拉黑行之前，用户可见）。
+        //    词表漏网词（听歌版等）由 ClipNoiseDetector 扩词 + 这里的时长判定双保险拦截。
+        val (shortSkipped, unblockedRest) = unblocked.partition {
+            PriorityScorer.isShortOriginal(it.originTag, it.durationMs, referenceMs)
+        }
+        // ③ 剪辑/DJ/改编版识别：命中关键词的链接沉底到"完整版之后、翻唱之前"
+        val (clean, clip) = unblockedRest.partition { !com.yinyue.domain.match.ClipNoiseDetector.isClipOrEdit(displayTitle(it)) }
         val ordered = clean.sortedWith(
             compareByDescending<AudioLink> { platformPriority[it.platform] ?: Int.MIN_VALUE }
                 .thenByDescending { PriorityScorer.sourceTier(isManual(it), localFileExists(it)) }
@@ -66,9 +74,20 @@ object SourceOrdering {
                 .thenByDescending { it.priorityScore }
                 .thenBy { it.id },
         )
+        // 时长不对的短剪辑：仅**显示口径**（弹层 includeBlacklisted=true）沉底可见；
+        // 候选口径（起播）已从 partition 剔除，不回填
+        val shortOrdered = shortSkipped.sortedWith(
+            compareByDescending<AudioLink> { if (it.originTag > 0) 1 else 0 }
+                .thenByDescending { it.priorityScore }
+                .thenBy { it.id },
+        )
         // 拉黑行沉底（仅显示口径）：永远排在全部可用行之后
         val blacklistedOrdered = blacklistedRows.sortedBy { it.id }
-        return ordered + clipOrdered + blacklistedOrdered
+        return if (includeBlacklisted) {
+            ordered + clipOrdered + shortOrdered + blacklistedOrdered
+        } else {
+            ordered + clipOrdered
+        }
     }
 
     fun isManual(link: AudioLink): Boolean = link.platform == "local"
