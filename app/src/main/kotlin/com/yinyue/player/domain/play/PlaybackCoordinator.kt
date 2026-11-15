@@ -234,6 +234,50 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 play(mid.musicId, resumePos)
             }
         }
+        // 播放停滞检测（2026-11-15 终极实锤"快进到后段循环同一首不切歌"）：
+        // B站直链 URL 带签名 deadline（~15 分钟），播放到后段时未缓存段需要网络 Range 读——
+        // URL 临近过期/CDN 拒绝尾部 Range 时**读流卡死且无任何事件**（无 ENDED、无 error），
+        // 播放器卡在尾部 → 永不切歌（用户感知"循环同一首"）。
+        // 检测：isPlaying 中 position 连续 15s 不推进 → 视为流卡死 → 同曲断点重竞速（换 URL 重读），
+        // 限 2 次（复用 midPlaybackRetryCount，换歌/起播成功清零），耗尽走熔断暂停。
+        scope.launch {
+            var lastPos = -1L
+            var lastProgressAt = 0L
+            while (true) {
+                kotlinx.coroutines.delay(3_000)
+                val mid = _nowPlaying.value
+                val pos = PlayerController.position.value
+                val playing = PlayerController.state.value.isPlaying
+                if (!playing || mid.musicId <= 0L || mid.exhausted || mid.mvMode) {
+                    lastPos = pos
+                    lastProgressAt = System.currentTimeMillis()
+                    continue
+                }
+                if (pos != lastPos) {
+                    lastPos = pos
+                    lastProgressAt = System.currentTimeMillis()
+                    continue
+                }
+                if (System.currentTimeMillis() - lastProgressAt < 15_000) continue
+                lastProgressAt = System.currentTimeMillis()
+                if (midPlaybackRetryCount >= 2) {
+                    android.util.Log.i("YY-END", "播放停滞且重试已耗尽，「${mid.songName}」熔断暂停")
+                    PlayerController.pauseKeepItem()
+                    _nowPlaying.value = mid.copy(
+                        switching = false,
+                        exhausted = true,
+                        exhaustedReason = "播放停滞恢复失败，点播放重试",
+                    )
+                    continue
+                }
+                midPlaybackRetryCount++
+                android.util.Log.w(
+                    "YY-END",
+                    "播放停滞（15s 无推进 @${pos / 1000}s，「${mid.songName}」）断点重竞速（第 $midPlaybackRetryCount 次）",
+                )
+                play(mid.musicId, pos)
+            }
+        }
         // 最近播放：起播且 musicId 变化时落一条记录（MV 不计入）
         scope.launch {
             var recordedId: Long = -1
