@@ -295,7 +295,16 @@ fun PlayerScreen(onBack: () -> Unit) {
                         .size(64.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surface)
-                        .clickable { PlayerController.togglePlayPause() },
+                        .clickable {
+                            // exhausted 终态（全部音源失效+暂停保留）：点播放 = **重走解析链**
+                            // （play(musicId)），而非 resume 失败曲——原 URL 已死，resume 无效
+                            //（用户报告"拉进度条到后端直接暂停，点播放键无效"，2026-11-08）
+                            if (now.exhausted && now.musicId != 0L) {
+                                coordinator.play(now.musicId)
+                            } else {
+                                PlayerController.togglePlayPause()
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(

@@ -790,7 +790,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             android.util.Log.i("YY-SKIP", "「${music.songName}」无可用音源，自动切换下一首（连续第 $autoSkipFailCount 首）")
             if (nextTrack()) return
         } else {
-            PlayerController.stopAndClear()
+            // exhausted 终态：pause 保留当前 MediaItem（2026-11-08，用户报告"车机显示下一首
+            // 被停止"、"播放键变成停止键"）——stopAndClear 的 c.stop() 会让 PlaybackState 变
+            // STATE_NONE，车机/手机都显示"停止"且无法 resume；pause 保留条目，
+            // 点播放 = resume 当前曲重试（原 URL 可能已恢复）。条目仍保留可手动切源。
+            PlayerController.pauseKeepItem()
             autoSkipFailCount = 0
         }
         _nowPlaying.value = _nowPlaying.value.copy(

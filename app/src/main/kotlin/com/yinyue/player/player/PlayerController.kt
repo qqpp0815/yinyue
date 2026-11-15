@@ -314,6 +314,16 @@ object PlayerController {
         if (c.isPlaying) c.pause() else c.play()
     }
 
+    /** 暂停并保留当前条目（exhausted 终态用，2026-11-08 用户报告"车机显示下一首被停止"、
+     *  "播放键变成停止键"）：stopAndClear 的 c.stop() 会让 PlaybackState 变 STATE_NONE，
+     *  车机/手机都显示"停止"且无法 resume；pause 保留条目，点播放 = resume 当前曲重试
+     *  （原 URL 可能已恢复）。与 stopAndClear 的区别：不推进纪元、不清播放意图。 */
+    fun pauseKeepItem() = onMain {
+        val c = controller ?: return@onMain
+        if (c.isPlaying) c.pause()
+        seekHold.reset()
+    }
+
     /** 暂停并清空当前条目（切歌/播放失败时避免"歌名与声音不符"）；同时推进纪元，中断等待旧起播的协程 */
     fun stopAndClear() = onMain {
         val c = controller ?: return@onMain
