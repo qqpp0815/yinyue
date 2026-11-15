@@ -568,12 +568,21 @@ class PlaybackCoordinator private constructor(private val context: Context) {
      * 不当「死链」证据（弱网/证书/首包慢都可能刚好卡满预算）。
      */
     private suspend fun playInternal(musicId: Long, resumePositionMs: Long) {
-        // 入口日志（2026-11-15 定位循环续播）：每次起播的曲目/断点/来源必须可见
+        // 入口日志（2026-11-15 定位循环续播）：每次起播的曲目/断点/来源必须可见。
+        // 栈取 12 帧并过滤协程机械帧（invokeSuspend/access/resumeWith 等），露出真实调用链
+        // （onTrackEnded→nextTrack→play / playQueueItemAt / 错误监听等）——诊断"界面与音源错位"。
         android.util.Log.i(
             "YY-END",
             "playInternal id=$musicId resume=$resumePositionMs caller=" +
-                Exception().stackTrace.take(4)
-                    .joinToString("<") { "${it.className.substringAfterLast('.').substringBefore('$')}.${it.methodName}" },
+                Exception().stackTrace
+                    .drop(1)
+                    .filter {
+                        !it.className.contains("Continuation") && !it.methodName.contains("invokeSuspend") &&
+                            !it.methodName.contains("resumeWith") && !it.methodName.contains("access$") &&
+                            it.className.contains("PlaybackCoordinator")
+                    }
+                    .take(5)
+                    .joinToString("<") { "${it.methodName}:${it.lineNumber}" },
         )
         currentMv = null
         val sameSong = currentMusicId == musicId

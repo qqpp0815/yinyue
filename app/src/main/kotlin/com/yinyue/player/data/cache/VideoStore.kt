@@ -52,6 +52,7 @@ object VideoStore {
         runCatching {
             target.parentFile?.mkdirs()
             val tmp = File(target.absolutePath + ".tmp")
+            var written = 0L
             client.newCall(
                 Request.Builder().url(url)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
@@ -62,16 +63,30 @@ object VideoStore {
                 .execute()
                 .use { resp ->
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                    val contentLength = resp.header("Content-Length")?.toLongOrNull()
                     resp.body?.byteStream()?.use { input ->
-                        tmp.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+                        tmp.outputStream().use { output -> written += input.copyTo(output, 64 * 1024) }
                     } ?: throw IllegalStateException("empty body")
+                    // 完整性校验（2026-11-15：B站 CDN 会提前断流，部分下载被标 ok——
+                    // 坏 m4s 进缓存后 fMP4 extractor 读到垃圾 box，播放卡 00:00/行为异常）：
+                    // ① 服务器给了 Content-Length 时字节数必须一致；② m4s 必须以 ftyp 开头
+                    if (contentLength != null && written != contentLength) {
+                        throw IllegalStateException("incomplete $written/$contentLength")
+                    }
+                    val head = ByteArray(4)
+                    tmp.inputStream().use { it.read(head) }
+                    if (head.decodeToString() != "ftyp") {
+                        throw IllegalStateException("not an mp4 fragment (bad magic)")
+                    }
                 }
             if (target.exists()) target.delete()
             tmp.renameTo(target)
             android.util.Log.i("YY-DL", "ok ${target.length()}B -> ${target.name}")
             target
         }.onFailure {
-            // 不再静默：失败原因必须可见（此前 getOrNull 吞掉了 HTTP 码 / IO 异常）
+            // 不再静默：失败原因必须可见（此前 getOrNull 吞掉了 HTTP 码 / IO 异常）；
+            // 坏 tmp 必须删除，否则残留文件会被 localAudio 当成可用缓存
+            runCatching { File(target.absolutePath + ".tmp").delete() }
             android.util.Log.w("YY-DL", "failed url=${url.take(140)} err=${it::class.java.simpleName}: ${it.message}")
         }.getOrNull()
     }
