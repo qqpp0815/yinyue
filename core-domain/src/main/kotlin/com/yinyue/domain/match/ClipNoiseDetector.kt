@@ -20,7 +20,7 @@ object ClipNoiseDetector {
     )
 
     private val BOUNDED_EN = Regex(
-        "(?i)(^|[^a-z0-9])(dj|live|edit|cover|remix|remixes)([^a-z0-9]|$)",
+        "(?i)(^|[^a-z0-9])(dj|live|edit|cover|remix|remixes|bgm)([^a-z0-9]|$)",
     )
 
     private val PLAIN_EN = setOf("mix", "medley")

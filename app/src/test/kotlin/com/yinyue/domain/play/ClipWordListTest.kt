@@ -12,6 +12,8 @@ class ClipWordListTest {
         assertTrue(ClipNoiseDetector.isClipOrEdit("山水之间（听歌版）"))
         assertTrue(ClipNoiseDetector.isClipOrEdit("山水之间 听歌"))
         assertTrue(ClipNoiseDetector.isClipOrEdit("山水之间（空灵鼓）"))
+        assertTrue(ClipNoiseDetector.isClipOrEdit("山水之间 拼音师BGM"))
+        assertTrue(ClipNoiseDetector.isClipOrEdit("BGM版"))
         assertTrue(ClipNoiseDetector.isClipOrEdit("山水之间 (纯音乐)"))
         assertFalse(ClipNoiseDetector.isClipOrEdit("山水之间"))
         assertFalse(ClipNoiseDetector.isClipOrEdit("如愿"))
