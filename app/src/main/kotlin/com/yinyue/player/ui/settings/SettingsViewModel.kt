@@ -163,7 +163,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 导出运行日志（用户自助抓"自动连续切歌/车机暂停"现场，2026-11-08）：
-     * 抓取 logcat 环形缓冲中的 YY- 行（切源/跳歌/兜底/宽限/预热/拉黑）+ 关键日志，
+     * 来源有两路（2026-11-15 起）——① RuntimeLogCollector 自启动起的跟随落盘文件
+     * （logd 仅 256KB 且 app 无权扩容，现场会被滚动覆盖；live 文件 2MB×2 轮转保留）
+     * ② 当前 `logcat -d` 快照（兜住跟随进程未启动前的空窗）。
      * 写到应用外部私有目录 logs/runtime_log.txt——用户通过文件管理器或
      * `adb pull /sdcard/Android/data/com.yinyue.player/files/logs/runtime_log.txt` 提供给开发者。
      */
@@ -173,14 +175,23 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
                     val app = getApplication<Application>()
-                    val tags = listOf(
-                        "YY-SPEED", "YY-SKIP", "YY-END", "YY-PROBE", "YY-WARM",
-                        "YY-QUEUE", "YY-FOCUS", "YY-DL", "YY-SOURCE", "YY-DEBUG",
-                        "ScriptHealth", "YinYue",
-                    )
-                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-s", *tags.toTypedArray()))
-                    val text = proc.inputStream.bufferedReader().use { it.readText() }
+                    val sb = StringBuilder()
+                    // ① 跟随落盘的历史现场（跨重启保留）
+                    com.yinyue.player.RuntimeLogCollector.liveFiles(app).forEach { f ->
+                        sb.append("===== ${f.name} =====\n")
+                        sb.append(f.readText())
+                        sb.append('\n')
+                    }
+                    // ② 当前 logcat 快照（级别不过滤：E/W 级失败行同样保留）
+                    val tags = com.yinyue.player.RuntimeLogCollector.TAGS.toTypedArray()
+                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-s", *tags))
+                    val snap = proc.inputStream.bufferedReader().use { it.readText() }
                     proc.waitFor()
+                    if (snap.isNotBlank()) {
+                        sb.append("===== logcat snapshot =====\n")
+                        sb.append(snap)
+                    }
+                    val text = sb.toString()
                     val dir = java.io.File(app.getExternalFilesDir(null), "logs").apply { mkdirs() }
                     val f = java.io.File(dir, "runtime_log.txt")
                     f.writeText(text)
