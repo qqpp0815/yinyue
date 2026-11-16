@@ -227,6 +227,21 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                     android.util.Log.w("YY-END", "FILE_NOT_FOUND：清除疑似损坏的缓存条目后重试 ${curUrl.take(80)}")
                     runCatching { com.yinyue.player.player.cache.MusicCache.evictKey(context, curUrl) }
                 }
+                // 尾部死区直切（2026-11-16 模拟器实锤"错误循环同一首"，IO 族 2005 也命中）：
+                // 流声明 276s 实际数据只到 ~258s——播到数据尽头报 IO 错误，resumePos 已被
+                // hold/重试推到声明末尾（276s）→ 断点重试 seek 到同位置 → 尾部 Range 依旧
+                // 读不到 → 再错误 → 死循环，ENDED 永不触发。位置已贴近流声明末尾（±2s 内）
+                // 时，尾部数据不可恢复 → 跳过重试直接切歌。
+                val ioFamily = err.errorCode in 2000..2999
+                val nearTail = (mid.durationMs ?: 0L) > 0L && (mid.durationMs!! - resumePos) <= 2_000L
+                if (ioFamily && nearTail) {
+                    android.util.Log.w(
+                        "YY-END",
+                        "IO错误@尾部（pos=${resumePos / 1000}s ≈ dur ${mid.durationMs!! / 1000}s），尾部数据不可恢复 → 自动下一首",
+                    )
+                    nextTrack(fromUser = false)
+                    return@collect
+                }
                 android.util.Log.w(
                     "YY-END",
                     "播放中错误 ${err.errorCode} @${resumePos / 1000}s，「${mid.songName}」断点重竞速（第 $midPlaybackRetryCount 次）",
