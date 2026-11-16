@@ -39,13 +39,28 @@ object SourceOrdering {
         platformPriority: Map<String, Int>,
         localFileExists: (AudioLink) -> Boolean,
         includeBlacklisted: Boolean = false,
+        baselineDurationMs: Long? = null,
     ): List<AudioLink> {
         // 组内"完整原唱参考时长"：取原唱链接中的最长时长；无原唱时长时退化为全部链接最长
         val referenceMs = links.filter { it.originTag > 0 }.mapNotNull { it.durationMs }.maxOrNull()
             ?: links.mapNotNull { it.durationMs }.maxOrNull()
+        // ⓪ 查找表基准时长窗口（2026-11-15 用户实测"切歌后放 1 秒左右重新改链接放"）：
+        //    durationMs 缺失的链接绕过了 isShortOriginal 剔除，起播 1 秒后才被 ±5s 校验
+        //    打回换链接——起播体验差。这里在候选侧就按查找表基准（官方网站精确匹配时长）
+        //    做窗口过滤：|durationMs - baseline| > 5s 的链接**候选口径直接剔除**（显示口径
+        //    沉底保留）；durationMs 缺失（null）的保留但排到最后（无时长信息=不可信）。
+        val baseline = baselineDurationMs?.takeIf { it > 30_000L }
+        val unblocked0 = links.filterNot { it.blacklisted }
+        val (durationMismatched, unblocked) = if (baseline != null) {
+            unblocked0.partition { link ->
+                val d = link.durationMs
+                d != null && d > 0 && (maxOf(d, baseline) - minOf(d, baseline)) > 5_000L
+            }
+        } else {
+            emptyList<AudioLink>() to unblocked0
+        }
         // ① 用户拉黑：候选口径直接移出（起播/切源永远不尝试，除非手动点击解除）；
         //    显示口径保留但**沉底**（排序后附加），让用户能看到并解除
-        val unblocked = links.filterNot { it.blacklisted }
         val blacklistedRows = if (includeBlacklisted) links.filter { it.blacklisted } else emptyList()
         // ② 时长不对的剪辑版（短原唱）【2026-11-15 用户报告"都是剪辑版，时间长短都不对，
         //    优先级最高"】：**候选口径直接剔除**（原曲全失效时短剪辑顶上，听到的时长不对；
@@ -83,13 +98,15 @@ object SourceOrdering {
         )
         // 拉黑行沉底（仅显示口径）：永远排在全部可用行之后
         val blacklistedOrdered = blacklistedRows.sortedBy { it.id }
+        // 时长不对（查找表基准窗口外）的链接：仅**显示口径**沉底可见，排在剪辑版之后
+        val durationMismatchedOrdered = durationMismatched.sortedBy { it.id }
         // 候选口径（起播/切源）只返回**完整版**（clean 组）——词表命中的剪辑/DJ 版、
-        // 时长不对的短剪辑全部不参与起播（2026-11-15 用户实测"音源1非兜底，2 分多的
-        // 剪辑版优先级最高"：平台脚本优先级（platformPriority 第一比较器）会让高优
-        // 平台的剪辑版压过其他平台的完整原曲，仅沉底不够，必须从候选剔除）。
-        // 原曲全失效时宁可走 B站兜底，也不自动播剪辑版；弹层保留全部行供手动切换。
+        // 时长不对的短剪辑/时长窗口外的链接全部不参与起播（2026-11-15 用户实测"音源1
+        // 非兜底，2 分多的剪辑版优先级最高"：平台脚本优先级（platformPriority 第一
+        // 比较器）会让高优平台的剪辑版压过其他平台的完整原曲，仅沉底不够，必须从候选
+        // 剔除）。原曲全失效时宁可走 B站兜底，也不自动播剪辑版；弹层保留全部行供手动切换。
         return if (includeBlacklisted) {
-            ordered + clipOrdered + shortOrdered + blacklistedOrdered
+            ordered + clipOrdered + shortOrdered + durationMismatchedOrdered + blacklistedOrdered
         } else {
             ordered
         }

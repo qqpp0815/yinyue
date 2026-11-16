@@ -616,6 +616,8 @@ private fun SourceSheet(musicId: Long, onDismiss: () -> Unit) {
                 // 弹层显示口径：被拉黑的源保留并沉底（带"已拉黑"标记与解除按钮），
                 // 起播/切源候选仍由 SourceOrdering 默认口径过滤（用户报告拉黑后源消失无法解除，2026-11-08）
                 includeBlacklisted = true,
+                // 时长窗口过滤基准：实体声明时长（聚合众数/官方查找表校准）
+                baselineDurationMs = now.durationMs,
             )
             defaultKey = db.musicDao().findById(musicId)?.defaultSourceId
         }

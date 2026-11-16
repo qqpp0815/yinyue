@@ -667,6 +667,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 全局预算：本地文件是 0 延迟快路径，不占用；所有在线解析/起播都必须在 deadline 内完成
         val deadlineAt = bootT0 + TOTAL_BOOT_BUDGET_MS
         val autoSwitch = SettingsRepository.get(context).autoSwitchSource()
+        // 查找表基准时长（用户方案"标准原版时长查找表"）：候选侧窗口过滤 + 起播侧
+        // ±5s 校验共用同一基准；官方网站精确匹配（wy→kg→kw→tx），结果写回实体持久化
+        val baselineDuration = StandardDurationResolver.lookup(
+            context, music.songName, music.artistName, music.durationMs,
+        )
 
         // startPosition 语义收紧（2026-11-15 用户实锤"快进进度条切到后段进入循环"）：
         // 旧版 sameSong 时取 position.value——列表循环队列仅 1 首（或随机选中自己）时，
@@ -707,6 +712,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             links1,
             ScriptManager.get(context).platformPriorities(),
             { localFileOf(it) != null },
+            baselineDurationMs = baselineDuration,
         )
         // 排序后再提一次默认源（排序会打乱原顺序，两次都做才能保证默认源真正在最前）
         val links1b = if (defKey != null) {
@@ -751,8 +757,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             // 与原曲本就有 ±15s 内容差异，兜底"有得听就行"）。
             run {
                 val streamDur = PlayerController.state.value.durationMs
-                // 查找表基准：官方网站精确匹配（网易云等）优先，聚合众数 fallback
-                val baseline = StandardDurationResolver.lookup(context, music.songName, music.artistName, music.durationMs) ?: 0L
+                // 查找表基准复用 playInternal 开头的 lookup 结果（会话缓存命中，无二次查询）
+                val baseline = baselineDuration ?: 0L
                 if (baseline > 30_000L && streamDur > 1_000L) {
                     val dev = if (streamDur > baseline) streamDur - baseline else baseline - streamDur
                     if (dev > 5_000L) {
