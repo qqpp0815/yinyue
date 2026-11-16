@@ -15,12 +15,15 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 object Md5 {
@@ -60,6 +63,20 @@ class LxScriptEngine(
     private var quickJs: QuickJs? = null
     private var pumpJob: Job? = null
 
+    // 专用引擎线程（2026-11-17 SIGSEGV 第二根因，tombstone 实锤）：
+    // QuickJS 的栈限（js_check_stack_overflow）按**运行时创建线程**的栈底计算；
+    // 之前 create 与 evaluate 落在任意 Default 工作线程上，线程不同则栈区域不同，
+    // 限值比对失效 → 深嵌套脚本解析时 js_parse_expr_binary 自递归直穿 guard page
+    // （SEGV_ACCERR, "likely due to stack overflow"）。修复：create/evaluate/close
+    // 全部钉死在同一个专用线程（64MB 栈），栈限基准与执行现场一致，QuickJS 自身
+    // 的溢出检查恢复有效；顺带把 native 侧串行化成单线程语义（evalMutex 之上的
+    // 第二道保险），并在 load 入口用 ScriptGuard 静态拒绝超深嵌套脚本（解析期
+    // 崩溃无法兜底，唯一防线是拒绝执行）。
+    private val engineExecutor = Executors.newSingleThreadExecutor(
+        BigStackThreadFactory("lx-qjs-engine", ENGINE_STACK_BYTES),
+    )
+    private val engineDispatcher: CoroutineDispatcher = engineExecutor.asCoroutineDispatcher()
+
     /** 同一实例的求值串行化（请求与定时器泵并发时保护 QuickJS 单线程语义） */
     private val evalMutex = Mutex()
     private var initDeferred: CompletableDeferred<LxInitedPayload>? = null
@@ -84,21 +101,40 @@ class LxScriptEngine(
         scriptInfo: LxCurrentScriptInfo = LxCurrentScriptInfo(),
     ): LxInitedPayload {
         check(quickJs == null) { "engine already loaded" }
+        // 不可信脚本静态预检（2026-11-17：超深嵌套社区脚本把 QuickJS 解析器栈打爆，
+        // tombstone 实锤 js_parse_expr_binary 自递归；解析期崩溃无超时/锁可救，
+        // 必须在进入 QuickJS 之前拒绝）——不合规直接抛，候选按失败处理。
+        ScriptGuard.validate(script)
         header = LxScriptHeaderParser.parse(script)
 
         val deferred = CompletableDeferred<LxInitedPayload>()
         initDeferred = deferred
-        val qjs = QuickJs.create(Dispatchers.Default)
+        // 哨兵先行：保证 QuickJS 实例计数恒 ≥ 1（否则并行 close 交叉会清空
+        // 进程级 JNI 类缓存，见 companion 注释）
+        ensureSentinel()
+        val qjs = withContext(engineDispatcher) {
+            val instance = QuickJs.create(engineDispatcher)
+            // QuickJS 内部栈上限：越限时 js_check_stack_overflow 抛 JS 异常而非
+            // 穿透 guard page（ScriptGuard 之外的第二道解析/递归防线）
+            runCatching { instance.maxStackSize = JS_MAX_STACK_BYTES }
+            instance
+        }
         quickJs = qjs
         try {
             registerNatives(qjs, scriptInfo)
             // 附加 ";void 0" 使脚本完成值为 undefined，避免 evaluate<Unit> 的类型转换问题
-            qjs.evaluate<Unit>(shim(gson.toJson(scriptInfo)) + "\n;void 0")
+            withContext(engineDispatcher) {
+                qjs.evaluate<Unit>(shim(gson.toJson(scriptInfo)) + "\n;void 0")
+            }
             // rawScript：部分脚本读自身源码做自更新（落雪 currentScriptInfo.rawScript）
             runCatching {
-                qjs.evaluate<Unit>("globalThis.__lx_script_info.rawScript = ${gson.toJson(script)};\n;void 0")
+                withContext(engineDispatcher) {
+                    qjs.evaluate<Unit>("globalThis.__lx_script_info.rawScript = ${gson.toJson(script)};\n;void 0")
+                }
             }
-            qjs.evaluate<Unit>(script + "\n;void 0")
+            withContext(engineDispatcher) {
+                qjs.evaluate<Unit>(script + "\n;void 0")
+            }
             // 定时器泵在 inited 之后才启动：加载期（混淆脚本的字符串解码很重）插队求值会拖慢甚至拖超时
             val payload = withTimeout(initTimeoutMs) { deferred.await() }
             startTimerPump(qjs)
@@ -121,7 +157,9 @@ class LxScriptEngine(
                 if (quickJs !== qjs) return@launch
                 runCatching {
                     evalMutex.withLock {
-                        qjs.evaluate<Int>("\n__lx_pump_timers()\n")
+                        withContext(engineDispatcher) {
+                            qjs.evaluate<Int>("\n__lx_pump_timers()\n")
+                        }
                     }
                 }
             }
@@ -160,7 +198,15 @@ class LxScriptEngine(
         """.trimIndent()
         val resultJson: String = try {
             withTimeout(timeoutMs) {
-                qjs.evaluate<Unit>(expr)
+                // 提交段必须持 evalMutex（2026-11-16 SIGSEGV 根因，native 堆栈实锤）：
+                // async IIFE 提交是同步 JS 执行（到第一个 await 挂起才返回），与定时器泵的
+                // 持锁 tick 并发进入 libquickjs（非线程安全）→ js_regexp_test →
+                // JS_ToStringInternal SIGSEGV（批量探测高密度 resolve 首次大量触发）。
+                // 锁内只提交（async IIFE 挂起即返回），deferred.await 在锁外由泵 tick 推进——
+                // 提交锁短暂释放后泵才能 tick，无死锁。
+                evalMutex.withLock {
+                    withContext(engineDispatcher) { qjs.evaluate<Unit>(expr) }
+                }
                 deferred.await()
             }
         } catch (e: TimeoutCancellationException) {
@@ -184,17 +230,72 @@ class LxScriptEngine(
     internal suspend fun evalRaw(expression: String): Any? {
         val qjs = quickJs ?: return null
         return evalMutex.withLock {
-            runCatching { qjs.evaluate<Any?>("\n($expression)\n") }.getOrNull()
+            withContext(engineDispatcher) {
+                runCatching { qjs.evaluate<Any?>("\n($expression)\n") }.getOrNull()
+            }
         }
     }
 
     override fun close() {
         pumpJob?.cancel()
         pumpJob = null
-        runCatching { quickJs?.close() }
+        // close 与持锁 evaluate/泵 tick 并发 = use-after-free（热加载/删除正在使用的
+        // 引擎时触发）。有限等待持锁方退出后 close；超时则强制（防御挂死）。
+        // close 本身也必须落引擎线程（与 create/evaluate 同线程，栈限基准一致）。
+        runCatching {
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                    evalMutex.withLock {
+                        withContext(engineDispatcher) { quickJs?.close() }
+                    }
+                } ?: runCatching { withContext(engineDispatcher) { quickJs?.close() } }
+            }
+        }
         quickJs = null
         initDeferred = null
         pendingResults.clear()
+        runCatching { engineExecutor.shutdownNow() }
+    }
+
+    private companion object {
+        /** 引擎线程栈：64MB，给 QuickJS 解析器递归留足余量（配合 ScriptGuard 深度上限） */
+        const val ENGINE_STACK_BYTES: Long = 64L * 1024 * 1024
+
+        /** QuickJS 内部栈上限：32MB（< 引擎线程栈 64MB，越限时 QuickJS 抛 JS 异常而非爆栈） */
+        const val JS_MAX_STACK_BYTES: Long = 32L * 1024 * 1024
+
+        /**
+         * 哨兵引擎（2026-11-17 SIGABRT 根因修复）：
+         * quickjs-kt 的 JNI 类缓存是**进程级 static**（jni_globals_generated.c 的 _cls_*），
+         * 仅在 `instance_count <= 0` 时被 release_globals 的 clear_jni_refs_cache 删除。
+         * 多引擎并行时，一个实例 close 使 count 归 0 → clear 删光 static 引用，而另一实例
+         * 的 initGlobals/求值正持有这些引用 → `DeleteGlobalRef stale reference` →
+         * JNI abort（SIGABRT）。库自身无锁不修。
+         * 规避：进程内常驻一个**永不关闭**的空 QuickJs 实例，count 恒 ≥ 1 → clear 永不
+         * 触发 → static 缓存永生 → 多实例并行 create/close/evaluate 全安全。
+         * 哨兵只 create 不 evaluate 不 close，成本 = 一个空 runtime + 一条大栈线程（懒提交）。
+         */
+        @Volatile
+        private var sentinel: QuickJs? = null
+
+        private val sentinelExecutor = Executors.newSingleThreadExecutor(
+            BigStackThreadFactory("lx-qjs-sentinel", ENGINE_STACK_BYTES),
+        )
+        private val sentinelDispatcher: CoroutineDispatcher = sentinelExecutor.asCoroutineDispatcher()
+
+        private val sentinelMutex = Mutex()
+
+        /** 确保哨兵实例存活（任何引擎 create 之前调用） */
+        suspend fun ensureSentinel() {
+            if (sentinel != null) return
+            sentinelMutex.withLock {
+                if (sentinel == null) {
+                    sentinel = withContext(sentinelDispatcher) {
+                        QuickJs.create(sentinelDispatcher)
+                    }
+                }
+            }
+        }
     }
 
     // ---------- 内部实现 ----------

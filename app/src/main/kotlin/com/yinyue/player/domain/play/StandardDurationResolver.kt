@@ -39,6 +39,14 @@ object StandardDurationResolver {
     private fun keyOf(songName: String, artistName: String): String =
         MetadataNormalizer.normalizedKey(songName, artistName, MetadataNormalizer.DedupMode.SONG_AND_ARTIST)
 
+    /**
+     * 标准时长的合理性区间（2026-11-17 模拟器实测"起风了命中 35s"）：官方搜索结果里
+     * 混有试听版/花絮/预告（35s 命中即此类），污染查找表 → 候选窗口按 35s 过滤 →
+     * 正常 4 分多版本全军覆没 → 只剩 B 站兜底（"切歌后放 1 秒重新改链接放"同族现象
+     * 的新根因）。歌曲标准时长必在 [60s, 15min] 区间外者一律不可信。
+     */
+    internal fun isPlausibleDuration(ms: Long): Boolean = ms in 60_000L..900_000L
+
     /** 歌手核心键一致（拼音/中文归一后比对） */
     private fun artistMatches(artistA: String, artistB: String): Boolean {
         val a = NameCleaner.coreKey(artistA)
@@ -57,11 +65,12 @@ object StandardDurationResolver {
             val page = withTimeoutOrNull(LOOKUP_BUDGET_MS) {
                 provider.search(keyword, 1, 10)
             } ?: continue
-            // 精确匹配：归一歌名相等 + 歌手一致 → 官方标准时长
+            // 精确匹配：归一歌名相等 + 歌手一致 → 官方标准时长；时长必须在合理区间
+            //（试听版/花絮的 35s 之类直接不认，见 isPlausibleDuration 注释）
             val match = page.list.firstOrNull { track ->
                 NameCleaner.coreSongName(track.songName) == normalizedSong &&
                     artistMatches(track.artistName, artistName) &&
-                    (track.durationMs ?: 0L) > 30_000L
+                    (track.durationMs ?: 0L).let { it > 0L && isPlausibleDuration(it) }
             } ?: continue
             table[keyOf(songName, artistName)] = match.durationMs!!
             Log.i("YY-END", "标准时长查找表命中：$songName（${match.durationMs / 1000}s）@$platform")
@@ -98,7 +107,9 @@ object StandardDurationResolver {
                     val entity = db.musicDao().findByNormalizedKey(
                         MetadataNormalizer.normalizedKey(songName, artistName, MetadataNormalizer.DedupMode.SONG_AND_ARTIST),
                     )
-                    val entityDur = entity?.durationMs?.takeIf { it > 0 }
+                    // 回退值同样要做合理性校验：历史污染写入的 35s 之类不可作为基准
+                    //（返回 null = 跳过窗口校验，候选不被误杀）
+                    val entityDur = entity?.durationMs?.takeIf { it > 0 && isPlausibleDuration(it) }
                     val official = queryOfficial(songName, artistName)
                     if (official != null) {
                         // 持久化：官方数据写回实体表（聚合众数被官方数据覆盖/校准）
