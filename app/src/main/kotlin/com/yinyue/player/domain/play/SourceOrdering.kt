@@ -41,15 +41,30 @@ object SourceOrdering {
         includeBlacklisted: Boolean = false,
         baselineDurationMs: Long? = null,
     ): List<AudioLink> {
-        // 组内"完整原唱参考时长"：取原唱链接中的最长时长；无原唱时长时退化为全部链接最长
-        val referenceMs = links.filter { it.originTag > 0 }.mapNotNull { it.durationMs }.maxOrNull()
-            ?: links.mapNotNull { it.durationMs }.maxOrNull()
         // ⓪ 查找表基准时长窗口（2026-11-15 用户实测"切歌后放 1 秒左右重新改链接放"）：
         //    durationMs 缺失的链接绕过了 isShortOriginal 剔除，起播 1 秒后才被 ±5s 校验
         //    打回换链接——起播体验差。这里在候选侧就按查找表基准（官方网站精确匹配时长）
         //    做窗口过滤：|durationMs - baseline| > 5s 的链接**候选口径直接剔除**（显示口径
         //    沉底保留）；durationMs 缺失（null）的保留但排到最后（无时长信息=不可信）。
-        val baseline = baselineDurationMs?.takeIf { it > 30_000L }
+        //    基准本身同样做合理性校验（[60s,15min]，与 StandardDurationResolver 同口径）：
+        //    弹层路径传来的实体历史值可能是被试听版污染的 35s，直接做窗口会把正常歌全灭。
+        val baseline = baselineDurationMs?.takeIf { StandardDurationResolver.isPlausibleDuration(it) }
+        // 组内"完整原唱参考时长"（isShortOriginal 相对判定的基准）：
+        // **优先用查找表基准**（2026-11-17 模拟器实测根因）：组内"最长原唱"会被误标原唱的
+        // DJ版/0.8x版（九张机 DJ名龙版 408s、起风了 0.8x版 462s）抬高，且抬高发生在 ±5s
+        // 窗口过滤之前——真版（244s/321s）反被 isShortOriginal 的 ≤90% 比例规则判成
+        // "短剪辑"剔除 → 44/52 条链接 0 候选 → 只剩 B站兜底（音轨 221s 剪辑版，与查找表
+        // 差 23s）。官方精确匹配的查找表基准就是标准原版时长，直接作参考值。
+        // 无基准时退化为"原唱链接中的最长时长"，但**排除版本词命中行**：同名 DJ版/剪辑版
+        // 常被平台误标原唱（ DJ版 关键词可识别），不排除会同样抬高参考值误杀真版。
+        val referenceMs = baseline ?: run {
+            val isVersionWord = { link: AudioLink ->
+                com.yinyue.domain.match.ClipNoiseDetector.isClipOrEdit(displayTitle(link))
+            }
+            links.filter { it.originTag > 0 && !isVersionWord(it) }.mapNotNull { it.durationMs }.maxOrNull()
+                ?: links.filter { !isVersionWord(it) }.mapNotNull { it.durationMs }.maxOrNull()
+                ?: links.mapNotNull { it.durationMs }.maxOrNull()
+        }
         val unblocked0 = links.filterNot { it.blacklisted }
         val (durationMismatched, unblocked) = if (baseline != null) {
             unblocked0.partition { link ->

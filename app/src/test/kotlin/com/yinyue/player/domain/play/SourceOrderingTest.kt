@@ -102,4 +102,79 @@ class SourceOrderingTest {
         )
         assertEquals(listOf(2L), SourceOrdering.ordered(links, mapOf("kw" to 1, "kg" to 1), noLocal).map { it.id })
     }
+
+    // ── 2026-11-17 候选误杀回归（第 1 轮验证第 2/6 项失败根因）──
+    // 误标原唱的 DJ版/0.8x版 在 ±5s 窗口过滤前把 referenceMs 抬高（旧实现取"最长原唱"），
+    // 真版被 isShortOriginal 的 ≤90% 比例规则判短剪辑剔除 → 44/52 条链接 0 候选 →
+    // B站兜底播 221s 剪辑版（与查找表 244s 差 23s）。
+    // 修复：有查找表基准时以基准为参考时长；无基准时参考时长排除版本词命中行。
+
+    @Test
+    fun `查找表基准作参考时长 误标原唱的DJ长版不再杀掉真版（九张机复现）`() {
+        val links = listOf(
+            link(1, "kg", score = 131, originTag = 1, durationMs = 408_000), // 九张机(DJ名龙版) 误标原唱
+            link(2, "kw", score = 121, originTag = 1, durationMs = 244_000), // 真版（查找表 244s）
+            link(3, "wy", score = 111, originTag = 1, durationMs = 245_500), // 真版 ±5s 内
+        )
+        val ordered = SourceOrdering.ordered(
+            links,
+            mapOf("kg" to 1, "kw" to 1, "wy" to 1),
+            noLocal,
+            baselineDurationMs = 244_000L,
+        )
+        // DJ 408s 超出 ±5s 窗口被剔除；真版以 244s 为参考不再被判短剪辑 → 0 候选不再复现
+        assertEquals(listOf(2L, 3L), ordered.map { it.id })
+    }
+
+    @Test
+    fun `起风了同根因 0_8x版462s 不再抬高参考时长杀掉 321s 真版`() {
+        val links = listOf(
+            link(1, "kw", score = 131, originTag = 1, durationMs = 462_000), // 起风了(0.8x版) 误标原唱
+            link(2, "kg", score = 121, originTag = 1, durationMs = 321_000), // 真版（查找表 321s）
+        )
+        val ordered = SourceOrdering.ordered(
+            links,
+            mapOf("kw" to 1, "kg" to 1),
+            noLocal,
+            baselineDurationMs = 321_000L,
+        )
+        assertEquals(listOf(2L), ordered.map { it.id })
+    }
+
+    @Test
+    fun `无基准时参考时长排除版本词误标行（DJ版不再杀掉真版）`() {
+        // displayTitle 回退到 remoteTrackId，用标题触发 ClipNoiseDetector 的 DJ 词命中
+        val links = listOf(
+            link(1, "kg", score = 131, originTag = 1, durationMs = 408_000)
+                .copy(remoteTrackId = "九张机(DJ名龙版)"),
+            link(2, "kw", score = 121, originTag = 1, durationMs = 244_000),
+        )
+        // 候选口径：DJ 版进剪辑组剔除；参考时长=244s（DJ 行不计入 max）→ 真版保留
+        assertEquals(
+            listOf(2L),
+            SourceOrdering.ordered(links, mapOf("kg" to 1, "kw" to 1), noLocal).map { it.id },
+        )
+        // 弹层显示口径：DJ 版沉底保留可见
+        val sheet = SourceOrdering.ordered(
+            links, mapOf("kg" to 1, "kw" to 1), noLocal, includeBlacklisted = true,
+        )
+        assertEquals(listOf(2L, 1L), sheet.map { it.id })
+    }
+
+    @Test
+    fun `被污染的基准时长（试听版 35s 假命中）不做窗口过滤`() {
+        // 弹层路径传入的实体历史值可能是 35s 试听版假命中（起风了实测污染值）；
+        // 不可信基准跳过窗口校验（与 StandardDurationResolver 同口径），正常版本不被误杀
+        val links = listOf(
+            link(1, "kw", score = 121, originTag = 1, durationMs = 321_000),
+            link(2, "kg", score = 111, originTag = 1, durationMs = 322_000),
+        )
+        val ordered = SourceOrdering.ordered(
+            links,
+            mapOf("kw" to 1, "kg" to 1),
+            noLocal,
+            baselineDurationMs = 35_000L,
+        )
+        assertEquals(listOf(1L, 2L), ordered.map { it.id })
+    }
 }

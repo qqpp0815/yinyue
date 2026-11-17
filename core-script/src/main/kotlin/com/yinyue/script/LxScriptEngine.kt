@@ -113,27 +113,29 @@ class LxScriptEngine(
         // 进程级 JNI 类缓存，见 companion 注释）
         ensureSentinel()
         val qjs = withContext(engineDispatcher) {
-            val instance = QuickJs.create(engineDispatcher)
-            // QuickJS 内部栈上限：越限时 js_check_stack_overflow 抛 JS 异常而非
-            // 穿透 guard page（ScriptGuard 之外的第二道解析/递归防线）
-            runCatching { instance.maxStackSize = JS_MAX_STACK_BYTES }
-            instance
+            withWriteGate {
+                val instance = QuickJs.create(engineDispatcher)
+                // QuickJS 内部栈上限：越限时 js_check_stack_overflow 抛 JS 异常而非
+                // 穿透 guard page（ScriptGuard 之外的第二道解析/递归防线）
+                runCatching { instance.maxStackSize = JS_MAX_STACK_BYTES }
+                instance
+            }
         }
         quickJs = qjs
         try {
             registerNatives(qjs, scriptInfo)
             // 附加 ";void 0" 使脚本完成值为 undefined，避免 evaluate<Unit> 的类型转换问题
             withContext(engineDispatcher) {
-                qjs.evaluate<Unit>(shim(gson.toJson(scriptInfo)) + "\n;void 0")
+                withReadGate { qjs.evaluate<Unit>(shim(gson.toJson(scriptInfo)) + "\n;void 0") }
             }
             // rawScript：部分脚本读自身源码做自更新（落雪 currentScriptInfo.rawScript）
             runCatching {
                 withContext(engineDispatcher) {
-                    qjs.evaluate<Unit>("globalThis.__lx_script_info.rawScript = ${gson.toJson(script)};\n;void 0")
+                    withReadGate { qjs.evaluate<Unit>("globalThis.__lx_script_info.rawScript = ${gson.toJson(script)};\n;void 0") }
                 }
             }
             withContext(engineDispatcher) {
-                qjs.evaluate<Unit>(script + "\n;void 0")
+                withReadGate { qjs.evaluate<Unit>(script + "\n;void 0") }
             }
             // 定时器泵在 inited 之后才启动：加载期（混淆脚本的字符串解码很重）插队求值会拖慢甚至拖超时
             val payload = withTimeout(initTimeoutMs) { deferred.await() }
@@ -158,7 +160,7 @@ class LxScriptEngine(
                 runCatching {
                     evalMutex.withLock {
                         withContext(engineDispatcher) {
-                            qjs.evaluate<Int>("\n__lx_pump_timers()\n")
+                            withReadGate { qjs.evaluate<Int>("\n__lx_pump_timers()\n") }
                         }
                     }
                 }
@@ -205,7 +207,7 @@ class LxScriptEngine(
                 // 锁内只提交（async IIFE 挂起即返回），deferred.await 在锁外由泵 tick 推进——
                 // 提交锁短暂释放后泵才能 tick，无死锁。
                 evalMutex.withLock {
-                    withContext(engineDispatcher) { qjs.evaluate<Unit>(expr) }
+                    withContext(engineDispatcher) { withReadGate { qjs.evaluate<Unit>(expr) } }
                 }
                 deferred.await()
             }
@@ -231,7 +233,7 @@ class LxScriptEngine(
         val qjs = quickJs ?: return null
         return evalMutex.withLock {
             withContext(engineDispatcher) {
-                runCatching { qjs.evaluate<Any?>("\n($expression)\n") }.getOrNull()
+                withReadGate { runCatching { qjs.evaluate<Any?>("\n($expression)\n") }.getOrNull() }
             }
         }
     }
@@ -246,9 +248,9 @@ class LxScriptEngine(
             kotlinx.coroutines.runBlocking {
                 kotlinx.coroutines.withTimeoutOrNull(3_000L) {
                     evalMutex.withLock {
-                        withContext(engineDispatcher) { quickJs?.close() }
+                        withContext(engineDispatcher) { withReadGate { quickJs?.close() } }
                     }
-                } ?: runCatching { withContext(engineDispatcher) { quickJs?.close() } }
+                } ?: runCatching { withContext(engineDispatcher) { withReadGate { quickJs?.close() } } }
             }
         }
         quickJs = null
@@ -272,8 +274,12 @@ class LxScriptEngine(
          * 的 initGlobals/求值正持有这些引用 → `DeleteGlobalRef stale reference` →
          * JNI abort（SIGABRT）。库自身无锁不修。
          * 规避：进程内常驻一个**永不关闭**的空 QuickJs 实例，count 恒 ≥ 1 → clear 永不
-         * 触发 → static 缓存永生 → 多实例并行 create/close/evaluate 全安全。
+         * 触发 → static 缓存不会被 close 路径删掉。
          * 哨兵只 create 不 evaluate 不 close，成本 = 一个空 runtime + 一条大栈线程（懒提交）。
+         *
+         * 【2026-11-17 验证补充】哨兵只封住了 count→0 的 clear 路径，防不住并发 create
+         * 之间的交叉（initGlobals 的 set_cls_* 删旧引新本身无锁）——批量探测 4 并发
+         * create 实测仍 1/4 会话 SIGABRT。完整修复见下方 [lifecycleGate]。
          */
         @Volatile
         private var sentinel: QuickJs? = null
@@ -291,10 +297,44 @@ class LxScriptEngine(
             sentinelMutex.withLock {
                 if (sentinel == null) {
                     sentinel = withContext(sentinelDispatcher) {
-                        QuickJs.create(sentinelDispatcher)
+                        withWriteGate { QuickJs.create(sentinelDispatcher) }
                     }
                 }
             }
+        }
+
+        /**
+         * 进程级引擎生命周期闸门（2026-11-17 SIGABRT 残余根因，A 类回归清零补丁）：
+         * quickjs-kt 1.0.15 的 `QuickJs.create` → JNI `initGlobals` 会对**进程级 static**
+         * `_cls_*`（jni_globals_generated.c `set_cls_unit` 等）做
+         * `DeleteGlobalRef(旧) + NewGlobalRef(新)`，库自身无锁。
+         * - create×create：两个并发 create 同时读到同一个旧 `_cls_unit` 句柄并各自
+         *   DeleteGlobalRef，后者删到已被释放的句柄 → `stale reference with serial
+         *   number 2 v. current 3` JNI abort（实测批量探测 PROBE_CONCURRENCY=4，
+         *   1/4 会话崩，栈：LxScriptEngine$load→QuickJs$Companion.create→initGlobals）。
+         * - create×evaluate：evaluate/defineBinding 会读取 `_cls_*`（cls_unit(env) 等），
+         *   create 的 Delete 让并发求值拿到 stale ref——同族崩溃，机理相同。
+         * 哨兵（ensureSentinel）只保证 instance_count ≥ 1，使 close 的
+         * clear_jni_refs_cache 不触发（count→0 路径），防不住以上两条交叉路径。
+         * 闸门语义：**create 独占写锁；evaluate/defineBinding/close 持读锁**——
+         * 读读并发不受影响（批量探测 4 并发吞吐不变），写锁仅覆盖 create 的毫秒级窗口。
+         * 所有闸门获取/释放都在单个线程的同步段内完成（不跨挂起点持锁），无死锁回路：
+         * 写锁段不获取任何其他锁；读锁段最内层，外层的 evalMutex/sentinelMutex 各处获取顺序一致。
+         */
+        private val lifecycleGate = java.util.concurrent.locks.ReentrantReadWriteLock(true)
+
+        private inline fun <T> withWriteGate(block: () -> T): T {
+            val lock = lifecycleGate.writeLock()
+            lock.lock()
+            return try { block() } finally { lock.unlock() }
+        }
+
+        // inline：调用方的 block 里常含 suspend 调用（qjs.evaluate），非内联 lambda 体
+        // 不允许挂起；内联后代码落回调用方上下文（suspend/非 suspend 均可用）。
+        private inline fun <T> withReadGate(block: () -> T): T {
+            val lock = lifecycleGate.readLock()
+            lock.lock()
+            return try { block() } finally { lock.unlock() }
         }
     }
 
@@ -338,6 +378,11 @@ class LxScriptEngine(
     }
 
     private fun registerNatives(qjs: QuickJs, scriptInfo: LxCurrentScriptInfo) {
+        // defineBinding 走 JNI，同样读取进程级 _cls_* static —— 持读闸门（与 create 互斥）
+        withReadGate { registerNativesLocked(qjs, scriptInfo) }
+    }
+
+    private fun registerNativesLocked(qjs: QuickJs, scriptInfo: LxCurrentScriptInfo) {
         qjs.defineBinding("__lx_send", object : FunctionBinding<Any?> {
             override fun invoke(args: Array<Any?>): Any? {
                 val name = args.getOrNull(0) as? String
