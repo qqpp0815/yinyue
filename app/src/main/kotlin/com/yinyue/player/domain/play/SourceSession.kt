@@ -38,9 +38,31 @@ object SourceSession {
     private const val MAX_RETRIES = 3
     private const val RETRY_INTERVAL_MS = 3_000L
 
+    /** B站兜底成功后的复核原因（PlaybackCoordinator 同口径引用） */
+    const val FALLBACK_RECHECK_REASON = "fallback-success-recheck"
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val seq = AtomicLong(0)
+
+    /**
+     * 复核候选选择（纯函数，便于单测）。
+     *
+     * F 证据链缺口（2026-11-19 模拟器 6/6 复现「首曲整曲停留 B站源」的后半段）：
+     * 兜底成功排的复核（[FALLBACK_RECHECK_REASON]）只查 EXPIRED 链时必空转——
+     * 本轮解析被预算截断/引擎冷却误判"未确认"的链按设计**不落 EXPIRED**
+     * （起播失败≠失效），cacheState 仍是 REMOTE → 复核开始即"剩余=0"，无人自愈。
+     * 所以兜底成功的复核要包含该曲全部远端链（本地文件除外）：复核成功
+     * markPlayable 恢复 REMOTE（下一播回到音源1），复核失败不写任何状态。
+     */
+    internal fun recheckCandidates(links: List<AudioLink>, fallbackSuccess: Boolean): List<AudioLink> {
+        val remote = links.filter { it.localPath.isNullOrBlank() }
+        return if (fallbackSuccess) {
+            remote
+        } else {
+            remote.filter { it.cacheState == CacheState.EXPIRED }
+        }
+    }
 
     /**
      * 播放终态兜底：后台慢慢复核，而不是把本次失败写回全库。
@@ -58,8 +80,10 @@ object SourceSession {
                 val links = if (musicId == 0L) {
                     db.audioLinkDao().listExpired().take(20)
                 } else {
-                    db.audioLinkDao().listByMusicOrdered(musicId)
-                        .filter { it.cacheState == CacheState.EXPIRED && it.localPath.isNullOrBlank() }
+                    recheckCandidates(
+                        db.audioLinkDao().listByMusicOrdered(musicId),
+                        reason == FALLBACK_RECHECK_REASON,
+                    )
                 }
                 recheck(app, db, links, budgetMs = MAX_RECHECK_MS, retries = 1)
             }

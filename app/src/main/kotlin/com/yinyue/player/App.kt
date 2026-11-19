@@ -11,6 +11,14 @@ class App : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // 归一层预热（F 根因修复②，2026-11-20）：opencc4j 繁转简词典**首次调用**要
+        // 在进程内加载 ~3.3s（instrumentation 实测），而 keyOf→normalizeSong 在起播
+        // 热路径上（playInternal → instantBaseline → keyOf）——冷启动第一首点歌会把
+        // 4.5s 全局预算吃光，竞速/慢轮被截断跳过 → B站兜底整曲。启动即后台加载词典，
+        // 用户点歌时（导航至少数秒）早已预热完成，keyOf 归一语义不变。
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            com.yinyue.domain.normalize.NormalizerWarmup.warm()
+        }
         // 崩溃日志：把最后一次未捕获异常落盘（设置页「崩溃日志」可查看），便于定位闪退
         com.yinyue.player.CrashLogger.install(this)
         // 应用内运行日志收集（2026-11-15）：logd 主缓冲仅 256KB 且实测 app 域无权

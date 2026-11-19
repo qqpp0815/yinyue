@@ -258,23 +258,58 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         scope.launch {
             var lastPos = -1L
             var lastProgressAt = 0L
+            var tailStallSince = 0L
             while (true) {
                 kotlinx.coroutines.delay(3_000)
                 val mid = _nowPlaying.value
+                val st = PlayerController.state.value
                 val pos = PlayerController.position.value
-                val playing = PlayerController.state.value.isPlaying
-                if (!playing || mid.musicId <= 0L || mid.exhausted || mid.mvMode) {
+                val now = System.currentTimeMillis()
+                if (mid.musicId <= 0L || mid.exhausted || mid.mvMode) {
+                    tailStallSince = 0L
                     lastPos = pos
-                    lastProgressAt = System.currentTimeMillis()
+                    lastProgressAt = now
+                    continue
+                }
+                // 尾部 BUFFERING 停滞直切（2026-11-19 实锤"拖动进度条到绝对末尾永久卡死"）：
+                // seek 落在流声明末尾 ±300ms 内而流实际数据更短（或尾部 Range 永读不满）时，
+                // 播放器停在 BUFFERING——不 ENDED、不报错、无 IO 事件；v0.13.76 的
+                // 「IO错误@尾部」（要错误事件）与下方播放停滞检测（要 isPlaying）都覆盖不到
+                // → 永久卡死、永不切歌。判定口径见 tailStallSkip（纯函数，单测钉住）：
+                // 未播放 + 缓冲中 + 贴尾 ≤2s + 驻留 ≥8s。驻留从条件首次满足起算，
+                // 任一条件中断（起播到位/暂停/离开尾区）即清零。
+                val tailStallLive = !st.isPlaying && st.buffering &&
+                    (mid.durationMs ?: 0L) > 0L && (mid.durationMs!! - pos) <= TAIL_DEAD_ZONE_MS
+                tailStallSince = if (tailStallLive) {
+                    if (tailStallSince == 0L) now else tailStallSince
+                } else {
+                    0L
+                }
+                if (tailStallLive && now - tailStallSince >= TAIL_STALL_SKIP_MS) {
+                    android.util.Log.w(
+                        "YY-END",
+                        "尾部 BUFFERING 停滞 ${TAIL_STALL_SKIP_MS / 1000}s+（pos=${pos / 1000}s ≈ dur " +
+                            "${(mid.durationMs ?: 0L) / 1000}s，无 ENDED/无错误/seek 被忽略）" +
+                            "→ 自动下一首「${mid.songName}」",
+                    )
+                    tailStallSince = 0L
+                    lastPos = pos
+                    lastProgressAt = now
+                    nextTrack(fromUser = false)
+                    continue
+                }
+                if (!st.isPlaying) {
+                    lastPos = pos
+                    lastProgressAt = now
                     continue
                 }
                 if (pos != lastPos) {
                     lastPos = pos
-                    lastProgressAt = System.currentTimeMillis()
+                    lastProgressAt = now
                     continue
                 }
-                if (System.currentTimeMillis() - lastProgressAt < 15_000) continue
-                lastProgressAt = System.currentTimeMillis()
+                if (now - lastProgressAt < 15_000) continue
+                lastProgressAt = now
                 if (midPlaybackRetryCount >= 2) {
                     android.util.Log.i("YY-END", "播放停滞且重试已耗尽，「${mid.songName}」熔断暂停")
                     PlayerController.pauseKeepItem()
@@ -683,8 +718,19 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         val deadlineAt = bootT0 + TOTAL_BOOT_BUDGET_MS
         val autoSwitch = SettingsRepository.get(context).autoSwitchSource()
         // 查找表基准时长（用户方案"标准原版时长查找表"）：候选侧窗口过滤 + 起播侧
-        // ±5s 校验共用同一基准；官方网站精确匹配（wy→kg→kw→tx），结果写回实体持久化
-        val baselineDuration = StandardDurationResolver.lookup(
+        // ±5s 校验共用同一基准；官方网站精确匹配（wy→kg→kw→tx），结果写回实体持久化。
+        // F 根因修复（2026-11-19/20，模拟器 11/11 复现）：候选准备阶段不得有任何一次性
+        // 高成本调用。两段实证的冷进程黑洞：①旧版在此同步查官网（wy 搜索 ~0.6s 网络）；
+        // ②keyOf→normalizeSong 里 opencc4j 繁转简词典**首次调用加载 ~3.3s**（instrumentation:
+        // instantBaseline.keyOf 3326ms，第二次 1ms）。两段合计把 TOTAL_BOOT_BUDGET_MS 4.5s
+        // 吃光 → 竞速被截断成"无可播"假阴性 → 慢轮跳过 → B站兜底起播且复核无自愈 →
+        // 首曲整曲停留 bilivideo。修复：基准获取 0 网络成本（会话表 → 实体聚合众数）、
+        // 官网校准后台跑（calibrateInBackground，命中写回会话表/实体表）、OpenCC 词典由
+        // App.onCreate 后台预热（NormalizerWarmup），起播路径三段全部归零。
+        val baselineDuration = StandardDurationResolver.instantBaseline(
+            music.songName, music.artistName, music.durationMs,
+        )
+        StandardDurationResolver.calibrateInBackground(
             context, music.songName, music.artistName, music.durationMs,
         )
 
@@ -977,7 +1023,9 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 autoSkipFailCount = 0
                 // 兜底成功也要排复核：音源1 本轮可能是被预算截断/弱网误判"未确认"，
                 // 后台复核成功即恢复 REMOTE，下一首/下次点歌就能回到音源1，而不是长期停留在兜底。
-                SourceSession.scheduleRecheck(context, musicId, "fallback-success-recheck")
+                // （F 证据链 2026-11-19：复核候选不再只查 EXPIRED——预算截断的链按设计不落
+                // EXPIRED，旧口径复核必空转"剩余=0"，见 SourceSession.recheckCandidates）
+                SourceSession.scheduleRecheck(context, musicId, SourceSession.FALLBACK_RECHECK_REASON)
                 return
             }
         }
@@ -1446,6 +1494,37 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         /** 宽限时长：剩余预算与 1.5s 取小、非负（预算耗尽即 0，绝不越过 TOTAL_BOOT_BUDGET_MS） */
         fun slowStartGraceMs(deadlineAt: Long, nowMs: Long): Long =
             minOf(deadlineAt - nowMs, 1_500L).coerceAtLeast(0L)
+
+        /**
+         * 尾部死区宽度：位置距流声明末尾 ≤2s 视为"贴尾"（与 IO错误@尾部直切同口径，
+         * 允许负值——seek 落点越过声明末尾同样是尾部死区）。
+         */
+        const val TAIL_DEAD_ZONE_MS = 2_000L
+
+        /**
+         * 尾部 BUFFERING 停滞驻留多久判死：无事件死区需要观察期，太短会误杀尾部慢缓冲
+         * （CDN 补最后一段）与 seek 后的正常到位；8s 足够尾部慢缓冲自愈，远小于"永久卡死"。
+         */
+        const val TAIL_STALL_SKIP_MS = 8_000L
+
+        /**
+         * 尾部 BUFFERING 停滞判定（纯函数，2026-11-19 实锤"拖动进度条到绝对末尾永久卡死"）：
+         * seek 落在流声明末尾 ±300ms 内而流实际数据更短（或尾部 Range 永读不满）时，播放器
+         * 停在 BUFFERING——不 ENDED、不报 IO 错误、seek 被 hold 拉回后位置纹丝不动，
+         * v0.13.76 的「IO错误@尾部」（要错误事件）与本停滞检测（要 isPlaying）都覆盖不到。
+         * 判定四要素：未播放（排除正常播放/暂停）+ 缓冲中（排除暂停态）+ 贴尾 ≤2s
+         * （排除起播慢缓冲）+ 驻留 ≥[TAIL_STALL_SKIP_MS]（排除瞬时尾部重缓冲）。
+         */
+        fun tailStallSkip(
+            buffering: Boolean,
+            isPlaying: Boolean,
+            positionMs: Long,
+            durationMs: Long,
+            stallMs: Long,
+        ): Boolean =
+            !isPlaying && buffering && durationMs > 0L &&
+                durationMs - positionMs <= TAIL_DEAD_ZONE_MS &&
+                stallMs >= TAIL_STALL_SKIP_MS
 
         @Volatile
         private var instance: PlaybackCoordinator? = null

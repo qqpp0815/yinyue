@@ -6,7 +6,10 @@ import com.yinyue.domain.normalize.MetadataNormalizer
 import com.yinyue.domain.normalize.NameCleaner
 import com.yinyue.player.data.db.AppDatabase
 import com.yinyue.player.data.source.SourceRegistry
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,17 +30,55 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object StandardDurationResolver {
 
-    /** 会话内查找表：normalizedKey(song, artist) -> 标准时长 ms */
-    private val table = ConcurrentHashMap<String, Long>()
+    /** 会话内查找表：normalizedKey(song, artist) -> 标准时长 ms（internal 供单测播种） */
+    internal val table = ConcurrentHashMap<String, Long>()
 
     private val mutex = Mutex()
+
+    /**
+     * 后台校准域（F 根因修复，2026-11-19 模拟器 6/6 复现）：官网精确匹配查询
+     * （wy→kg→kw→tx，单平台预算 6s，冷启动首曲实测 wy 命中要 ~4s）**不再占用起播路径**。
+     * 旧版在 playInternal 里同步查询，「候选准备 3964ms（4条）」把 TOTAL_BOOT_BUDGET_MS
+     * 4.5s 吃光 → 竞速只剩 0.5s 被截断成"无可播"假阴性 → 慢轮跳过 → B站兜底起播 →
+     * 复核只查 EXPIRED 链剩余=0 无自愈 → 首曲整曲停留 bilivideo（用户 F 实锤）。
+     * 校准后台跑，命中写会话表+实体表，下一次播放零成本命中。
+     */
+    private val calibrateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 单平台搜索预算（provider 内部自带限频，这里限总时长防起播被拖死） */
     private const val LOOKUP_BUDGET_MS = 6_000L
 
-    /** 归一化查找表键 */
-    private fun keyOf(songName: String, artistName: String): String =
+    /** 归一化查找表键（internal 供单测播种/断言） */
+    internal fun keyOf(songName: String, artistName: String): String =
         MetadataNormalizer.normalizedKey(songName, artistName, MetadataNormalizer.DedupMode.SONG_AND_ARTIST)
+
+    /**
+     * 起播路径专用基准（0 网络成本，F 根因修复 2026-11-19）：会话查找表命中（后台校准
+     * 已回填，通常是校准后的官方值）→ 实体持久值（聚合众数，即"标准原版时长查找表"
+     * 设计文档定义的本体；35s 试听版之类污染值按 [isPlausibleDuration] 拒收）。
+     * 官网精确匹配查询已移至 [calibrateInBackground] 后台，本函数永不阻塞起播。
+     */
+    fun instantBaseline(songName: String, artistName: String, entityDurationMs: Long?): Long? {
+        table[keyOf(songName, artistName)]?.let { return it }
+        return entityDurationMs?.takeIf { it > 0 && isPlausibleDuration(it) }
+    }
+
+    /**
+     * 官网精确匹配查询后台化：命中写会话表 + 实体表持久化；全失败回退实体值并占位
+     * 会话表（同 [lookup]，本会话不再重复查询）。查找表已有基准时直接返回（无协程开销）。
+     */
+    fun calibrateInBackground(
+        context: Context,
+        songName: String,
+        artistName: String,
+        fallbackDuration: Long?,
+    ) {
+        val key = keyOf(songName, artistName)
+        if (table.containsKey(key)) return
+        calibrateScope.launch {
+            runCatching { lookup(context, songName, artistName, fallbackDuration) }
+        }
+    }
 
     /**
      * 标准时长的合理性区间（2026-11-17 模拟器实测"起风了命中 35s"）：官方搜索结果里

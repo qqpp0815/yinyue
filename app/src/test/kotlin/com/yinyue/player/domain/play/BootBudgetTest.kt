@@ -108,4 +108,30 @@ class BootBudgetTest {
             oneRoundPath < PlaybackCoordinator.TOTAL_BOOT_BUDGET_MS,
         )
     }
+
+    @Test
+    fun `候选准备之后竞速慢轮起播的保底组合仍在全局预算内`() {
+        // F 根因（2026-11-19，模拟器 6/6 复现）：候选准备阶段被同步官网查询（冷启动
+        // 首曲 wy 命中 ~4s，「候选准备 3964ms（4条）」）吃穿全局预算 → 竞速只剩 0.5s
+        // 被截断成"无可播"假阴性 → 慢轮跳过 → B站兜底起播且复核无自愈 → 首曲整曲
+        // 停留 bilivideo。修复：查找表基准改为 0 网络成本 instantBaseline（见
+        // InstantBaselineTest），候选准备回到纳秒级 DB/内存操作。这里钉住预算数学：
+        // 竞速上限 + 慢轮保底 + 起播保底之和必须装得进全局预算——任何一段变长，
+        // 候选准备期间再混入任何同步网络操作都会把起播链饿死进兜底。
+        val guaranteed = PlaybackCoordinator.FAST_RACE_MAX_MS +
+            PlaybackCoordinator.MIN_SLOW_BUDGET_MS +
+            PlaybackCoordinator.MIN_BOOT_AWAIT_MS
+        assertTrue(
+            "竞速${PlaybackCoordinator.FAST_RACE_MAX_MS}ms + 慢轮${PlaybackCoordinator.MIN_SLOW_BUDGET_MS}ms + " +
+                "起播${PlaybackCoordinator.MIN_BOOT_AWAIT_MS}ms = ${guaranteed}ms 应 <= 全局预算 " +
+                "${PlaybackCoordinator.TOTAL_BOOT_BUDGET_MS}ms",
+            guaranteed <= PlaybackCoordinator.TOTAL_BOOT_BUDGET_MS,
+        )
+        // 竞速开跑门槛（400ms）：扣除各保底段后，竞速必须仍有机会开起来，
+        // 否则预算紧张时竞速永远先被跳过、直进兜底（F 的表象）
+        assertTrue(
+            "全局预算扣除竞速/慢轮/起播保底后应仍 >= 竞速最小开跑门槛 400ms",
+            PlaybackCoordinator.TOTAL_BOOT_BUDGET_MS - guaranteed >= 400L,
+        )
+    }
 }
