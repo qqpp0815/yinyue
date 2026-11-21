@@ -73,4 +73,51 @@ class SourceBatchSelectTest {
         val selected = SourceBatchProber.selectForImport(healthy, existingNames = setOf("任意"), maxImports = 60)
         assertEquals(1, selected.size)
     }
+
+    // ---------- 批内同名塌缩（第 3 轮冒烟 check0 实锤，2026-11-22） ----------
+    // probe#1 弹窗『候选 300，可用 70，导入 56』但 user_script 仅落库 10 行：
+    // selectForImport 只对探测前 existingNames 去重，healthy 内部 5 个候选仓库互相搬运
+    // 的同名源在导入循环里彼此原地替换（importScriptForProbe 同名分支返回 entity），
+    // 每条都被计入 imported → 计数虚增 56 vs 真实 10 行。修复：排序后按名键塌缩，
+    // 每个名字只留排序最优一条，imported 计数=真实落库行数。
+
+    @Test
+    fun `check0 实锤 批内同名互相搬运只留最优一条（导入数=落库行数）`() {
+        // 5 个仓库的同名镜像源（探测都会通过）：旧规则逐条导入=逐条原地替换=计数 5 行实为 1 行
+        val healthy = listOf(
+            cand("r1-x.js", "音乐下载器", 3, 400),
+            cand("r2-x.js", "音乐下载器", 5, 100), // 平台最多响应最快 → 排序最优，留这条
+            cand("r3-x.js", "音乐下载器", 4, 200),
+            cand("r4-x.js", "音乐下载器", 3, 300),
+            cand("r5-x.js", "音乐下载器", 2, 500),
+        )
+        val selected = SourceBatchProber.selectForImport(healthy, existingNames = emptySet(), maxImports = 60)
+        assertEquals("批内同名必须塌缩为 1 条（旧规则 5 条全部导入=5 次原地替换，计数 5 落库 1）", 1, selected.size)
+        assertEquals("音乐下载器", selected.single().headerName)
+        assertEquals("塌缩必须保留排序最优（平台覆盖最多/响应最快）的那条", "r2-x.js", selected.single().name)
+    }
+
+    @Test
+    fun `批内同名塌缩后 不同名源互不挤压（计数=不同名数）`() {
+        val healthy = listOf(
+            cand("a1.js", "念心音源", 5, 100),
+            cand("a2.js", "念心音源", 3, 200), // 同名镜像 → 塌缩
+            cand("b1.js", "西瓜聚合源", 4, 150),
+            cand("b2.js", "西瓜聚合源", 2, 300), // 同名镜像 → 塌缩
+            cand("c1.js", "Ciallo", 2, 250),
+        )
+        val selected = SourceBatchProber.selectForImport(healthy, existingNames = emptySet(), maxImports = 60)
+        // 5 条健康候选 → 3 个不同名 → 导入 3 = 落库 3 行（probe#1 的 56 vs 10 修复口径）
+        assertEquals(listOf("念心音源", "西瓜聚合源", "Ciallo"), selected.map { it.headerName })
+    }
+
+    @Test
+    fun `头名缺失的候选不参与同名塌缩（按 url 区分，不同内容互不误杀）`() {
+        val healthy = listOf(
+            cand("a.js", null, 3, 100),
+            cand("b.js", null, 2, 200),
+        )
+        val selected = SourceBatchProber.selectForImport(healthy, existingNames = emptySet(), maxImports = 60)
+        assertEquals(2, selected.size)
+    }
 }

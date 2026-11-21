@@ -970,6 +970,17 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                         SourceHealth.clearLock(context, link.id)
                         return false
                     }
+                } else if (baseline > 30_000L && streamDur <= 1_000L) {
+                    // 可观测性日志（第 3 轮冒烟疑点6 定位，2026-11-22）：流时长未就绪时
+                    // ±5s 校验静默放行（旧实现无任何痕迹，"晚风 264s 两次未被 222s 基准
+                    // 剔除"即此路径——起播 READY 后 durationMs 常晚一拍经 200ms 轮询到达）。
+                    // 刻意不做"等待时长再判"：污染基准（搜索组覆写，已由
+                    // SearchDispatcher.shouldFillDurationFromGroup 修复）在场时会冤杀正确流；
+                    // 等污染根治、基准可信后再评估收紧。此处仅留痕供后续冒烟定位。
+                    android.util.Log.i(
+                        "YY-END",
+                        "时长校验跳过：流时长未就绪（${streamDur}ms ≤1s），基准=${baseline / 1000}s「${music.songName}」@${link.platform}",
+                    )
                 }
             }
             autoSkipFailCount = 0
@@ -1188,19 +1199,31 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（兜底门禁前）")
             return
         }
-        // 引擎未就绪闸门（根因⑥，2026-11-21 真机 09:36 会话情歌实锤）：冷启动 6.5s 内
-        // playInternal 已执行而 13 个脚本引擎只加载了部分，resolve 对未就绪平台
-        // attempted=false 静默跳过（resolve 引擎预算在"部分已加载"时给了 0）→ 候选池
-        // 实际只剩个别平台 → kw 手机网络 5s 超时 → B站兜底必现。进入兜底前若整链一次
-        // 脚本都没尝试过且引擎未满载，先等引擎加载（有界）再竞速重试一次，给正常源
-        // 自证机会——B站兜底只服务"真的无源"，不服务"引擎没来得及加载"。
-        if (engineNotReadyNeedsWait(tried.isEmpty(), hasScript, ScriptManager.get(context).loadedEngineIds().size, ScriptManager.get(context).enabledScripts().size)) {
+        // 零尝试救场闸门（引擎未就绪 + 预算耗尽两型，第 3 轮冒烟 item15 实锤）：
+        // ①引擎型（根因⑥，2026-11-21 真机 09:36 会话实锤）：冷启动引擎只加载部分，
+        //   resolve 对未就绪平台 attempted=false 静默跳过 → B站兜底必现。
+        // ②预算型（item15 实锤 2026-11-22）：候选准备（含空库补搜等待）5133ms 吃光 4.5s
+        //   全局预算 → 「竞速跳过：全局预算仅剩 -633ms」→ 0 次尝试 → B站兜底直链 10.3s。
+        //   旧闸门只判 loaded<total，引擎满载 12/12 时该组合无任何覆盖——而 B站兜底
+        //   本身要等 5-10s，给脚本源一次自带的本地预算竞速（fastRaceRanked 1.6s +
+        //   slowAttemptDeadlineAt 起播窗）严格更优。两型共同点：整链一次脚本都没尝试
+        //   过——B站兜底只服务"真的试过而无源"，不服务"没来得及试"。
+        if (zeroAttemptNeedsRescue(tried.isEmpty(), hasScript, ScriptManager.get(context).loadedEngineIds().size, ScriptManager.get(context).enabledScripts().size, remainingBootMs(deadlineAt))) {
             val mgr = ScriptManager.get(context)
+            val loadedNow = mgr.loadedEngineIds().size
+            val totalNow = mgr.enabledScripts().size
+            val reason = if (loadedNow < totalNow) {
+                "引擎未就绪（$loadedNow/$totalNow）"
+            } else {
+                "全局预算耗尽且一次脚本都没尝试（剩余 ${remainingBootMs(deadlineAt)}ms）"
+            }
             android.util.Log.i(
                 "YY-SPEED",
-                "引擎未就绪（${mgr.loadedEngineIds().size}/${mgr.enabledScripts().size}）：等待加载后竞速重试一次，不直接进兜底",
+                "零尝试救场（$reason）：等待加载后竞速重试一次，不直接进兜底",
             )
-            mgr.ensureEngines(mgr.enabledScripts().map { it.id }, ENGINE_WAIT_BOUNDED_MS)
+            if (loadedNow < totalNow) {
+                mgr.ensureEngines(mgr.enabledScripts().map { it.id }, ENGINE_WAIT_BOUNDED_MS)
+            }
             val retryLinks = remoteCands.filter { it.id !in tried }
             val retryRace = SourceResolution.fastRaceRanked(context, retryLinks, music, budgetMs = FAST_RACE_BUDGET_MS)
             android.util.Log.i(
@@ -1659,6 +1682,26 @@ class PlaybackCoordinator private constructor(private val context: Context) {
          */
         internal fun engineNotReadyNeedsWait(triedEmpty: Boolean, hasScript: Boolean, loaded: Int, total: Int): Boolean =
             triedEmpty && hasScript && total > 0 && loaded < total
+
+        /**
+         * 零尝试救场判定（纯函数，第 3 轮冒烟 item15 实锤配套，2026-11-22）：
+         * 整链一次脚本都没尝试过（triedEmpty）且有脚本时，两类组合都必须在兜底前
+         * 给脚本源一次自带本地预算的竞速——
+         * ①引擎型：引擎未满载（loaded < total），resolve 会静默跳过未就绪平台；
+         * ②预算型：引擎已满载但全局预算耗尽（剩余 < [MIN_BOOT_AWAIT_MS]，不足再起播
+         *   一次），item15 实锤「竞速跳过：全局预算仅剩 -633ms」→ 0 次尝试 → B站兜底
+         *   直链 10.3s——救场竞速用 FAST_RACE_BUDGET_MS + slowAttemptDeadlineAt 的本地
+         *   窗口，严格优于白等 10s 兜底。
+         */
+        internal fun zeroAttemptNeedsRescue(
+            triedEmpty: Boolean,
+            hasScript: Boolean,
+            loaded: Int,
+            total: Int,
+            remainingMs: Long,
+        ): Boolean =
+            triedEmpty && hasScript && total > 0 &&
+                (loaded < total || remainingMs < MIN_BOOT_AWAIT_MS)
 
         /** EXPIRED 残留救援候选上限：竞速预算纪律——救援不改变 fastRaceRanked 的预算窗口 */
         const val EXPIRED_RESCUE_MAX = 4

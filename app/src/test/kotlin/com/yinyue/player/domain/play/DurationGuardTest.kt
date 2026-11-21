@@ -234,6 +234,67 @@ class DurationGuardTest {
         assertFalse(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = true, hasScript = true, loaded = 13, total = 0))
     }
 
+    // ---------- 零尝试救场闸门（第 3 轮冒烟 item15 实锤，2026-11-22） ----------
+    // 冷启动 6s 点歌 → 候选准备 5133ms 吃光 4.5s 全局预算 → 「竞速跳过：全局预算仅剩
+    // -633ms」→ 0 次尝试 → B站兜底直链 10.3s。旧闸门 engineNotReadyNeedsWait 只判
+    // loaded<total，引擎满载 12/12（ScriptHealth ok=12/12）时"预算耗尽+tried=0"组合
+    // 无任何覆盖。零尝试救场 = 引擎型 ∪ 预算型，救场竞速用本地窗口严格优于白等兜底。
+
+    @Test
+    fun `item15 实锤 引擎满载但预算耗尽且零尝试 → 必须救场`() {
+        // 实锤现场：ScriptHealth ok=12/12、候选准备 5133ms、剩余 -633ms、tried=0
+        assertTrue(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = true, loaded = 12, total = 12, remainingMs = -633L,
+            ),
+        )
+    }
+
+    @Test
+    fun `引擎未满载时无论预算多少都救场（根因⑥ 口径并入）`() {
+        assertTrue(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = true, loaded = 2, total = 12, remainingMs = 4_000L,
+            ),
+        )
+        assertTrue(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = true, loaded = 2, total = 12, remainingMs = -633L,
+            ),
+        )
+    }
+
+    @Test
+    fun `预算充足且引擎满载 → 不救场（正常竞速路径自行工作）`() {
+        assertFalse(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = true, loaded = 12, total = 12, remainingMs = 3_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun `已尝试过脚本或无脚本 → 不救场（不掩盖真实失败与未导入终态）`() {
+        // 已尝试：竞速/慢轮失败是真实证据，兜底门禁按原口径判
+        assertFalse(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = false, hasScript = true, loaded = 12, total = 12, remainingMs = -633L,
+            ),
+        )
+        // 无脚本：终态提示"未导入音源脚本"职责，不是救场职责
+        assertFalse(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = false, loaded = 0, total = 0, remainingMs = -633L,
+            ),
+        )
+        // 剩余 799ms < MIN_BOOT_AWAIT_MS(800ms)：不足再起播一次，预算型救场生效
+        assertTrue(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = true, loaded = 12, total = 12, remainingMs = 799L,
+            ),
+        )
+    }
+
     // ---------- 会话表清理 ----------
 
     private val seededKeys = mutableListOf<String>()

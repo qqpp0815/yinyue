@@ -71,7 +71,11 @@ object SourceBatchProber {
      * 导入选择（纯函数，2026-11-22 用户指出"可用 66 只导入 30"缺陷配套）：
      * ① 同名候选跳过——同名在 importScriptForProbe 是原地覆盖不新增，不跳过则探测
      * 结果"导入 30"全为同名头部替换，源池零增长（5 个候选仓库互相搬运同名源）；
-     * ② 排序：平台覆盖数降序 → 最快响应时间升序；③ [maxImports] 截断。
+     * ② **批内同名塌缩**（第 3 轮冒烟实锤 v0.13.83 同类复发）：仅对探测前 existingNames
+     *    去重不够——healthy 内部 5 个仓库互相搬运的同名源彼此原地替换，循环里每条都
+     *    被计成 imported（弹窗"导入 56"实为 10 个不同名落库行）。排序后 distinctBy
+     *    名键，每个名字只留排序最优的一条，imported 计数=真实落库行数；
+     * ③ 排序：平台覆盖数降序 → 最快响应时间升序；④ [maxImports] 截断。
      */
     internal fun selectForImport(
         healthy: List<CandidateScript>,
@@ -87,6 +91,8 @@ object SourceBatchProber {
                 compareByDescending<CandidateScript> { it.platforms.size }
                     .thenBy { it.platforms.minOf { probe -> probe.responseTimeMs } },
             )
+            // 名键：归一头名；头名缺失的候选按 url 区分（不同内容不得互相塌缩）
+            .distinctBy { it.headerName?.trim()?.lowercase()?.takeIf { n -> n.isNotEmpty() } ?: it.url }
             .take(maxImports)
 
     suspend fun probeAndImport(context: Context): SourceProbeResult = withContext(Dispatchers.IO) {
@@ -175,11 +181,12 @@ object SourceBatchProber {
 
         var imported = 0
         var sameNameSkipped = 0
+        // 批内已导入名（第 3 轮冒烟实锤配套）：selectForImport 已按名塌缩，此处兜底
+        // 探测竞态下的同名漂移——同一名字第二次导入=原地替换不新增，绝不再计入 imported
+        val batchImportedNames = HashSet<String>()
         for ((item, rank) in ranked) {
-            // 同名候选已在 selectForImport 预过滤（净新增口径）：漏网的（竞态）由
-            // importScriptForProbe 的"同名替换"兜底——原地覆盖不新增，行为正确
             val headerNameLower = item.headerName?.trim()?.lowercase()
-            if (headerNameLower != null && headerNameLower in existingNames) {
+            if (headerNameLower != null && (headerNameLower in existingNames || headerNameLower in batchImportedNames)) {
                 sameNameSkipped++
                 continue
             }
@@ -188,6 +195,7 @@ object SourceBatchProber {
             }.getOrNull()
             if (entity != null) {
                 imported++
+                headerNameLower?.let { batchImportedNames.add(it) }
                 progress.value = progress.value.copy(
                     done = imported,
                     total = ranked.size,

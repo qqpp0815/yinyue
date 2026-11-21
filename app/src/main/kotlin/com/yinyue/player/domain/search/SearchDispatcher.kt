@@ -289,9 +289,13 @@ class SearchDispatcher private constructor(private val context: Context) {
             val musicId: Long
             if (entity != null) {
                 musicId = entity.id
-                // 时长/封面补齐：用组内综合时长，封面后到者补（各平台封面可得性不同）
-                val needDuration = groupDuration != null &&
-                    (entity.durationMs == null || Math.abs(entity.durationMs - groupDuration) > 5000)
+                // 时长只补缺不覆写（第 3 轮冒烟实锤，2026-11-22）：旧规则 |entity−group|>5s
+                // 即覆写，把官方校准落库的标准时长冲掉——九张机 244s→搜索组 90s（90000）、
+                // 晚风中一杯酒 264s→222s，下次冷启动若官网查询失败，±5s 起播校验将按污染
+                // 基准冤杀全部正确流（兜底/跳歌风暴）。entity.durationMs 是"标准时长查找表"
+                // 的持久化本体（官方精确命中由 StandardDurationResolver.lookup 每次播放写回
+                // 校准），搜索组是单次聚合的低可信值：只允许补缺失，不做覆写。
+                val needDuration = shouldFillDurationFromGroup(entity.durationMs, groupDuration)
                 val groupCover = group.firstNotNullOfOrNull { it.coverUrl?.takeIf { c -> c.isNotBlank() } }
                 val needCover = entity.coverUrl.isNullOrBlank() && groupCover != null
                 if (needDuration || needCover) {
@@ -666,5 +670,15 @@ class SearchDispatcher private constructor(private val context: Context) {
             instance ?: synchronized(this) {
                 instance ?: SearchDispatcher(context.applicationContext).also { instance = it }
             }
+
+        /**
+         * 搜索组时长是否允许写入既有实体（纯函数，第 3 轮冒烟实锤配套，2026-11-22）：
+         * **只补缺失，不覆写**。entity.durationMs 是"标准时长查找表"的持久化本体——
+         * 官方精确命中由 StandardDurationResolver.lookup 每次播放写回校准；搜索组是
+         * 单次聚合低可信值（九张机 244s 被覆写成组内 90s、晚风 264s→222s 的污染源）。
+         * 实体已有值时一律 false（无论组值差多少）；实体缺值且组值非空才补。
+         */
+        internal fun shouldFillDurationFromGroup(entityDurationMs: Long?, groupDuration: Long?): Boolean =
+            groupDuration != null && entityDurationMs == null
     }
 }
