@@ -287,6 +287,13 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         sourceUrl: String,
         healthPriority: Int,
     ): UserScriptEntity = withContext(Dispatchers.IO) {
+        // 长度预检（疑点3b 根因修复，2026-11-21 冒烟空曲库环境实锤）：批量探测曾把
+        // 1,822,710B 的脚本导入成功（enabled=true），而加载层 500KB 上限永远拒载 →
+        // enabledScripts 计 14、引擎只有 13 → 引擎计数永久 13/14，每次播放触发
+        // 「引擎未就绪」且 ensureEngines 冷却秒回。超限脚本在源头拒绝，绝不让毒进库。
+        if (ScriptSizeGuard.isOversize(scriptText)) {
+            throw InvalidLxScriptException(ScriptSizeGuard.rejectMessage(scriptText))
+        }
         val header = LxScriptHeaderParser.parse(scriptText)
         val existing = db.userScriptDao().allOnce()
         if (existing.size >= MAX_SCRIPTS) {
@@ -352,8 +359,11 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
     suspend fun connectTest(id: String): Boolean = perIdMutex(id).withLock {
         val len = db.userScriptDao().scriptTextLength(id) ?: return@withLock false
         if (len > MAX_SAFE_SCRIPTTEXT_BYTES) {
-            Log.w("ScriptManager", "脚本 $id 全文 ${len}B 超过安全上限，检测跳过（防 CursorWindow 崩溃）")
+            Log.w("ScriptManager", "脚本 $id 全文 ${len}B 超过安全上限，禁用并跳过检测（防 CursorWindow 崩溃）")
             recordConsole(id, "脚本全文 ${len}B 过大，无法加载（上限 500KB）")
+            // 与 loadEngineNow 同口径（疑点3b）：结构上不可加载的脚本必须禁用，
+            // 否则 enabledScripts 计数虚高 → 引擎计数永久 N-1/N 毒化播放链路。
+            runCatching { db.userScriptDao().setEnabled(id, false) }
             db.userScriptDao().updateTestResult(id, System.currentTimeMillis(), false)
             return@withLock false
         }
@@ -498,7 +508,12 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         if (!meta.enabled) return null
         val len = db.userScriptDao().scriptTextLength(id) ?: return null
         if (len > MAX_SAFE_SCRIPTTEXT_BYTES) {
-            Log.w("ScriptManager", "脚本 $id 全文 ${len}B 超过安全上限，跳过加载（防 CursorWindow 崩溃）")
+            Log.w("ScriptManager", "脚本 $id 全文 ${len}B 超过安全上限，禁用并跳过加载（防 CursorWindow 崩溃）")
+            // 疑点3b 配套（2026-11-21 冒烟实锤）：存量超限脚本只标失败时 enabledScripts
+            // 仍计数它（enabled=true 但永远加载不出）→ 引擎计数永久 N-1/N，播放链路
+            // 每曲触发「引擎未就绪」闸门。结构上不可加载的脚本必须禁用，让计数回归真实
+            // （音源列表仍可见该项，用户可自行删除）。
+            runCatching { db.userScriptDao().setEnabled(id, false) }
             db.userScriptDao().updateTestResult(id, System.currentTimeMillis(), false)
             loadFailedAt[id] = System.currentTimeMillis()
             return null

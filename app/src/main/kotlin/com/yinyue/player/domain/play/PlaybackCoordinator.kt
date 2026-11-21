@@ -371,6 +371,41 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         }
     }
 
+    /** 在途的后台元数据补搜（per musicId 去重；完成/失败后移除，允许后续重试） */
+    private val metadataSearchJobs = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
+
+    /**
+     * audio_link 空库时的元数据补搜（疑点3a/1 配套，见 playInternal 内注释）：
+     * 结果经 SearchDispatcher.search → mergeAndPersist 落库（music_entity + audio_link，
+     * 归一 key 与既有实体对齐），当次起播（空库有界等待）与本曲兜底复核、下次起播都能拿到脚本源。
+     * 返回在途 Job（同曲并发调用共享同一 Job），供空库路径 join 有界等待。
+     */
+    private fun scheduleBackgroundMetadataSearch(music: MusicEntity): kotlinx.coroutines.Job? {
+        metadataSearchJobs[music.id]?.let { if (it.isActive) return it }
+        android.util.Log.i(
+            "YY-SPEED",
+            "audio_link 为空：后台补搜元数据「${music.songName} ${music.artistName}」",
+        )
+        // 自引用收尾：Job 在 launch 后才有引用，经 holder 传入协程做完成后自清
+        val self = arrayOfNulls<kotlinx.coroutines.Job>(1)
+        val job = scope.launch {
+            runCatching {
+                com.yinyue.player.domain.search.SearchDispatcher.get(context).search(
+                    com.yinyue.player.domain.search.UnifiedSearchRequest(
+                        keyword = "${music.songName} ${music.artistName}",
+                        mode = com.yinyue.player.domain.search.SearchMode.AUDIO_ONLY,
+                    ),
+                )
+            }.onFailure {
+                android.util.Log.w("YY-SPEED", "后台补搜失败：${it.message?.take(80)}")
+            }
+            self[0]?.let { metadataSearchJobs.remove(music.id, it) }
+        }
+        self[0] = job
+        metadataSearchJobs[music.id] = job
+        return job
+    }
+
     private fun cancelFallbackProbe() {
         fallbackProbeJob?.cancel()
         fallbackProbeJob = null
@@ -465,6 +500,16 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private suspend fun onTrackEnded() {
         val mv = currentMv
         if (currentMusicId == 0L && mv == null) return
+        // 占位过渡/烧穿重入防护（2026-11-21 空 URI 占位修复配套，根因⑧）：
+        // 修复后曲尾不再报 ENOENT（旧推进靠「IO错误@尾部」自愈），"播完"信号来自
+        // ①live→blank 占位过渡（PlayerController.onPositionDiscontinuity）与
+        // ②既有 STATE_ENDED。若解析下一首期间占位项被用户播放键恢复而烧穿到队列尽头，
+        // ②会迟到重入 → 重复 nextTrack 连跳两首。切歌流程必先 stopAndClear→IDLE
+        // （switching 窗口内不会出现合法 ENDED），故 switching 进行中的播完信号一律忽略。
+        if (_nowPlaying.value.switching) {
+            android.util.Log.i("YY-END", "ENDED 信号被忽略：切歌进行中（switching=true）")
+            return
+        }
         // 决策日志（2026-11-15 定位循环续播）：ENDED 后每个分支的走向必须可见
         android.util.Log.i(
             "YY-END",
@@ -476,7 +521,12 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 明显提前（<92% 且丢 10s 以上）先同曲从断点续播（playInternal 带断点重竞速并 seek 到断点），
         // 续播 1 次（换直链+清坏缓存）仍提前结束则放行走正常切歌，避免死循环与"重复播放"感知。NONE 模式不介入；MV 线有自己的重播逻辑。
         if (mv == null && currentMusicId != 0L && playMode != PlayMode.NONE) {
-            val endedPos = PlayerController.position.value
+            // 占位过渡捕获的真实停止位置优先（2026-11-21 空 URI 占位修复配套）：
+            // 曲尾自然过渡进占位项时（PlayerController.onPositionDiscontinuity），轮询位置
+            // 已落到占位窗口（≈0ms），直接读 position 会把"提前结束"误判成"自然播完"。
+            // consumeAutoAdvanceEndedPosMs 返回旧窗口真实停止位置（截断流=截断点），
+            // 无占位过渡（单曲目 ENDED 等既有路径）返回 null → 回退轮询位置，行为不变。
+            val endedPos = PlayerController.consumeAutoAdvanceEndedPosMs() ?: PlayerController.position.value
             val actualDur = PlayerController.state.value.durationMs
             val declaredDur = _nowPlaying.value.durationMs ?: 0L
             val dur = if (actualDur > 0L) actualDur else declaredDur
@@ -723,8 +773,10 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         }
         val music = db.musicDao().findById(musicId) ?: return
         val bootT0 = System.currentTimeMillis()
-        // 全局预算：本地文件是 0 延迟快路径，不占用；所有在线解析/起播都必须在 deadline 内完成
-        val deadlineAt = bootT0 + TOTAL_BOOT_BUDGET_MS
+        // 全局预算：本地文件是 0 延迟快路径，不占用；所有在线解析/起播都必须在 deadline 内完成。
+        // （var：空库补搜的有界等待会按实际等待时长豁免回预算——兜底路径本就要等 2-5s，
+        //   不豁免的话等待吃光预算，重取的候选竞速/慢轮全被截断，等于白等。）
+        var deadlineAt = bootT0 + TOTAL_BOOT_BUDGET_MS
         val autoSwitch = SettingsRepository.get(context).autoSwitchSource()
         // 查找表基准时长（用户方案"标准原版时长查找表"）：候选侧窗口过滤 + 起播侧
         // ±5s 校验共用同一基准；官方网站精确匹配（wy→kg→kw→tx），结果写回实体持久化。
@@ -769,41 +821,95 @@ class PlaybackCoordinator private constructor(private val context: Context) {
 
         val hasScript = ScriptManager.get(context).enabledScripts().isNotEmpty()
         if (hasScript) startFallbackProbe(music)
-        val links0 = db.audioLinkDao().listValidByMusicOrdered(musicId)
-        // 先提默认源：用户指定过默认音源的歌曲，优先从它开始（命中锁定直链则秒起播）
-        val defKey = music.defaultSourceId
-        val links1 = if (defKey != null) {
-            val idx = links0.indexOfFirst { "${it.platform}:${it.remoteTrackId}" == defKey }
-            if (idx > 0) listOf(links0[idx]) + links0.filterIndexed { i, _ -> i != idx } else links0
-        } else {
-            links0
-        }
-        val ordered = SourceOrdering.ordered(
-            links1,
-            ScriptManager.get(context).platformPriorities(),
-            { localFileOf(it) != null },
-            baselineDurationMs = baselineDuration,
-        )
-        // 排序后再提一次默认源（排序会打乱原顺序，两次都做才能保证默认源真正在最前）
-        val links1b = if (defKey != null) {
-            val idx = ordered.indexOfFirst { "${it.platform}:${it.remoteTrackId}" == defKey }
-            if (idx > 0) listOf(ordered[idx]) + ordered.filterIndexed { i, _ -> i != idx } else ordered
-        } else {
-            ordered
+
+        // 候选准备（可重入）：本地文件与远端候选的完整推导。空库补搜等待后重跑一次，
+        // 让"当次起播"用上刚落库的脚本源，而不是 31ms 直进兜底（第 2 轮冒烟 item1/10 实锤）。
+        suspend fun prepareCands(): PreparedCands {
+            val links0 = db.audioLinkDao().listValidByMusicOrdered(musicId)
+            // 先提默认源：用户指定过默认音源的歌曲，优先从它开始（命中锁定直链则秒起播）
+            val defKey = music.defaultSourceId
+            val links1 = if (defKey != null) {
+                val idx = links0.indexOfFirst { "${it.platform}:${it.remoteTrackId}" == defKey }
+                if (idx > 0) listOf(links0[idx]) + links0.filterIndexed { i, _ -> i != idx } else links0
+            } else {
+                links0
+            }
+            val ordered = SourceOrdering.ordered(
+                links1,
+                ScriptManager.get(context).platformPriorities(),
+                { localFileOf(it) != null },
+                baselineDurationMs = baselineDuration,
+            )
+            // 排序后再提一次默认源（排序会打乱原顺序，两次都做才能保证默认源真正在最前）
+            val links1b = if (defKey != null) {
+                val idx = ordered.indexOfFirst { "${it.platform}:${it.remoteTrackId}" == defKey }
+                if (idx > 0) listOf(ordered[idx]) + ordered.filterIndexed { i, _ -> i != idx } else ordered
+            } else {
+                ordered
+            }
+
+            val localLinks = links1b.filter { localFileOf(it) != null }
+            val remoteOriginal = links1b
+                .filter { localFileOf(it) == null && linkArtistMatchesEntity(it, music) }
+                .take(8)
+            val remoteCovers = links1b
+                .filter { localFileOf(it) == null && !linkArtistMatchesEntity(it, music) }
+                .take(3)
+            // 时长校验剔除过的链不再进候选（见 durationRejectedBySong 注释）：kw 205s 剪辑版
+            // 元数据谎报骗过候选窗口，不剔除的话每次竞速都赢、每次都白放几秒再被踢。
+            val rejectedHere = durationRejectedBySong[musicId] ?: emptySet<Long>()
+            val validCands = pruneDurationRejected(remoteOriginal + remoteCovers, rejectedHere) { it.id }
+            // 冷启动全链 EXPIRED 残留救援（疑点1 定案+修复，2026-11-21 冒烟 j15b 实锤）：
+            // 候选为空时取该曲 EXPIRED 残留链（无本地文件）前几条进竞速重新解析——成功即
+            // markPlayable 回 REMOTE 并起播，失败保持 EXPIRED 照旧进兜底；竞速预算纪律不变。
+            val rescueLinks = if (validCands.isEmpty() && hasScript) {
+                val rescue = expiredRescueCandidates(
+                    validCount = validCands.size,
+                    expiredNoLocal = db.audioLinkDao().listByMusicOrdered(musicId)
+                        .filter { it.cacheState == CacheState.EXPIRED && localFileOf(it) == null && it.id !in rejectedHere },
+                )
+                if (rescue.isNotEmpty()) {
+                    android.util.Log.i(
+                        "YY-SPEED",
+                        "候选为空：救援 ${rescue.size} 条 EXPIRED 残留链重新解析（${music.songName}）",
+                    )
+                }
+                rescue
+            } else {
+                emptyList()
+            }
+            return PreparedCands(localLinks, validCands, rescueLinks)
         }
 
-        val localLinks = links1b.filter { localFileOf(it) != null }
-        val remoteOriginal = links1b
-            .filter { localFileOf(it) == null && linkArtistMatchesEntity(it, music) }
-            .take(8)
-        val remoteCovers = links1b
-            .filter { localFileOf(it) == null && !linkArtistMatchesEntity(it, music) }
-            .take(3)
+        var cands = prepareCands()
         var attemptedAny = 0
-        // 时长校验剔除过的链不再进候选（见 durationRejectedBySong 注释）：kw 205s 剪辑版
-        // 元数据谎报骗过候选窗口，不剔除的话每次竞速都赢、每次都白放几秒再被踢。
-        val rejectedHere = durationRejectedBySong[musicId] ?: emptySet<Long>()
-        val remoteCands = pruneDurationRejected(remoteOriginal + remoteCovers, rejectedHere) { it.id }
+        // audio_link 空库补搜 + 有界等待（疑点1/6 根因修复，第 2 轮冒烟 item1/item10 实锤）：
+        // 候选与残留链都为空（新装/清库/换机恢复）时旧版 31ms 即进 B站兜底，脚本源永无机会；
+        // 第 1 轮修复只把补搜放后台、当次起播不等待 → 复核事后缓存 REMOTE 但当次不重播
+        // （九张机 R1 兜底 221s，R2/R3 才恢复 kw）。修复：仍不阻塞"候选准备"（F 根因纪律，
+        // 有候选的正常路径零变化），仅在**空库特例**里有界等待补搜落库（等待与 B站兜底
+        // 解析 2-5s 同量级）后重取候选走正常竞速；等待时长从全局预算中豁免（兜底本就要等）。
+        if (needsBackgroundMetadataSearch(validCount = cands.validCands.size, rescueCount = cands.rescueLinks.size, hasScript = hasScript)) {
+            val searchJob = scheduleBackgroundMetadataSearch(music)
+            val waitMs = metadataSearchWaitMs(remainingBootMs(deadlineAt))
+            if (searchJob != null && waitMs != null) {
+                android.util.Log.i(
+                    "YY-SPEED",
+                    "audio_link 空库：等待后台补搜落库（≤${waitMs}ms）后当次重取候选（${music.songName}）",
+                )
+                val t0 = System.currentTimeMillis()
+                runCatching { kotlinx.coroutines.withTimeoutOrNull(waitMs) { searchJob.join() } }
+                val waitedMs = System.currentTimeMillis() - t0
+                if (waitedMs > 0) deadlineAt += waitedMs
+                cands = prepareCands()
+                android.util.Log.i(
+                    "YY-SPEED",
+                    "补搜等待 ${waitedMs}ms → 重取候选 ${cands.remoteCands.size} 条（${music.songName}）",
+                )
+            }
+        }
+        val localLinks = cands.localLinks
+        val remoteCands = cands.remoteCands
         // 本歌本次起播是否发生过时长校验剔除（根因⑤，2026-11-21 真机 15:32 会话实锤）：
         // 山水之间连按 5 次，每次撞上不同的 kw 坏链（229s→200s→213s），最后一次连切+
         // 亚军烧尽+慢轮被连切砍掉 → 全部候选失败 634ms → YY-SKIP。剔除证明"元数据在
@@ -1457,6 +1563,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         val info = runCatching { BiliClient().resolvePlayUrl(bvid, 5_000L) }.getOrNull() ?: return false
         android.util.Log.i("YY-SPEED", "B站兜底：直链成功 len=${info.audioUrl.length}")
         _nowPlaying.value = _nowPlaying.value.copy(switching = true)
+        // 兜底流时长不参与查找表校验，也不按查找表裁剪（疑点4 硬证据排除，2026-11-21 冒烟）：
+        // 九张机兜底 MV 音轨 221s vs 查找表 244s（差 23s）、晚风中一杯酒 256s vs 264s、
+        // 起风了 326s vs 321s —— B站 MV 音轨与原曲本就有片头/尾奏级内容差（设计注释见
+        // playResolved 时长校验段「MV 音轨与原曲本就有 ±15s 内容差异，兜底有得听就行」）。
+        // 按查找表裁剪会把 MV 尾奏截断/冤枉兜底失败，违背兜底"有得听就行"的定位；
+        // UI 进度条按实际流时长绘制（PlayerScreen displayDuration 实际流时长优先），
+        // 播完判定用 actualDur，不产生提前结束误判。durationMs 传 null = 刻意保留全流。
         val epoch = PlayerController.playUrl(
             info.audioUrl,
             music.songName,
@@ -1546,6 +1659,52 @@ class PlaybackCoordinator private constructor(private val context: Context) {
          */
         internal fun engineNotReadyNeedsWait(triedEmpty: Boolean, hasScript: Boolean, loaded: Int, total: Int): Boolean =
             triedEmpty && hasScript && total > 0 && loaded < total
+
+        /** EXPIRED 残留救援候选上限：竞速预算纪律——救援不改变 fastRaceRanked 的预算窗口 */
+        const val EXPIRED_RESCUE_MAX = 4
+
+        /**
+         * 冷启动 EXPIRED 残留救援候选选择（纯函数，疑点1 配套）：
+         * 起播候选为空（validCount==0）时才启用——取无本地文件的 EXPIRED 残留链前 [max] 条
+         * 进竞速重新解析；正常路径（有候选）零开销返回空，绝不多试。
+         */
+        internal fun expiredRescueCandidates(
+            validCount: Int,
+            expiredNoLocal: List<AudioLink>,
+            max: Int = EXPIRED_RESCUE_MAX,
+        ): List<AudioLink> = if (validCount > 0) emptyList() else expiredNoLocal.take(max)
+
+        /**
+         * audio_link 空库后台补搜的触发判定（纯函数，疑点3a 配套）：候选与救援残留链都为空
+         * （新装/清库/换机恢复，库里连 EXPIRED 残留都没有）且已导入脚本（脚本源有机会被用到）
+         * → 后台补搜一次元数据；有任何候选/残留时不搜（起播路径零额外网络成本）。
+         */
+        internal fun needsBackgroundMetadataSearch(validCount: Int, rescueCount: Int, hasScript: Boolean): Boolean =
+            hasScript && validCount == 0 && rescueCount == 0
+
+        /** 空库补搜的有界等待：理想 4s（与 B站兜底解析 2-5s 同量级）；剩余预算不足 800ms 不等 */
+        const val METADATA_SEARCH_WAIT_MS = 4_000L
+        const val MIN_METADATA_SEARCH_WAIT_MS = 800L
+
+        /**
+         * 空库补搜的有界等待时长（纯函数，疑点1/6 配套）：剩余全局预算足够才等——
+         * 返回 min(理想 4s, 剩余)；剩余 < 800ms 返回 null = 不值得等，照旧兜底。
+         * 等到后按实际等待时长豁免回全局预算（deadlineAt += waitedMs）。
+         */
+        internal fun metadataSearchWaitMs(remainingMs: Long): Long? =
+            if (remainingMs < MIN_METADATA_SEARCH_WAIT_MS) null
+            else minOf(METADATA_SEARCH_WAIT_MS, remainingMs)
+
+        /**
+         * 起播候选集（playInternal.prepareCands 的产物；空库补搜等待后整体重算用）。
+         */
+        private data class PreparedCands(
+            val localLinks: List<AudioLink>,
+            val validCands: List<AudioLink>,
+            val rescueLinks: List<AudioLink>,
+        ) {
+            val remoteCands: List<AudioLink> get() = validCands + rescueLinks
+        }
 
         /** 引擎等待的有界预算（根因⑥：等引擎加载，不越过冷启动承诺太多） */
         const val ENGINE_WAIT_BOUNDED_MS = 2_500L

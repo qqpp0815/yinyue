@@ -113,6 +113,15 @@ class MvAwareSourceFactory(
         val videoUrl = mediaItem.requestMetadata.extras?.getString(EXTRA_VIDEO_URL).takeUnless { it.isNullOrEmpty() }
         val durationMs = mediaItem.requestMetadata.extras?.getLong(EXTRA_DURATION_MS, 0L) ?: 0L
         val url = mediaItem.localConfiguration?.uri?.toString().orEmpty()
+        // 空 URI 占位项守卫（根因⑧，2026-11-21 冒烟第 16 项实锤）：车机队列同步把整个
+        // 队列以空 URI 占位项塞进 delegate 时间线，当前曲流尾 ExoPlayer 预加载"下一项"
+        // 会把空 URI 当媒体打开（CacheDataSource→DefaultDataSource→FileDataSource("")→
+        // ENOENT，全会话 7 次，被「IO错误@尾部→自动下一首」自愈掩盖）。v0.13.82 的
+        // playUrl 守卫只挡了直接起播注入点；这里是所有 MediaItem 的必经点（系统性防线）：
+        // 空 URI 一律路由到静音占位源，不开任何数据源，且保留占位项元数据（车机列表不回归）。
+        if (PlaceholderAdvance.isBlankPlaceholderUri(url)) {
+            return BlankPlaceholderMediaSource(mediaItem)
+        }
         val base: androidx.media3.exoplayer.source.MediaSource = if (videoUrl == null) {
             delegate.createMediaSource(mediaItem)
         } else {
@@ -229,6 +238,39 @@ class QueueAwarePlayer(
             }
                 .collect { (items, index) -> syncDelegatePlaylist(items, index) }
         }
+        // 曲尾自然过渡进空占位项 → 服务端同进程统一处理（根因⑧配套，2026-11-21 装机实测）：
+        // ① 刹车：占位项由 BlankPlaceholderMediaSource 接管后曲尾不再报 ENOENT，播放器会
+        //    自然过渡进占位项；不刹车则占位项（10ms/个）在解析下一首期间烧穿到队列尽头
+        //    触发第二个 STATE_ENDED → onTrackEnded 重入连跳两首。pause 必须落在本进程
+        //    （应用侧 c.pause() 经 session IPC ~30ms 慢于烧穿 ~20ms）。
+        // ② 发"曲目播完"信号：live→blank 的 advance 在服务端 PositionInfo 可靠（同进程
+        //    真实对象）；controller 侧同事件经 session IPC 会丢失（实测 2→3 advance 未
+        //    送达），故信号由这里直调 PlayerController.onPlaceholderAdvanceFromService，
+        //    带旧窗口真实停止位置（截断流=截断点）供 onTrackEnded 提前结束判定。
+        //    blank→blank 烧穿步只刹车不发射（防重入连跳两首）。
+        addListener(
+            object : Player.Listener {
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) return
+                    val fromUri = oldPosition.mediaItem?.localConfiguration?.uri?.toString()
+                    val toUri = newPosition.mediaItem?.localConfiguration?.uri?.toString()
+                    if (PlaceholderAdvance.isBlankPlaceholderUri(toUri)) {
+                        android.util.Log.i(
+                            "YY-CAR",
+                            "占位过渡刹车（服务端同进程 pause，防烧穿重入）index=${newPosition.mediaItemIndex}",
+                        )
+                        pause()
+                    }
+                    if (PlaceholderAdvance.isPlaceholderAdvance(reason, fromUri, toUri)) {
+                        PlayerController.onPlaceholderAdvanceFromService(oldPosition.positionMs)
+                    }
+                }
+            },
+        )
     }
 
     fun releaseQueueSync() {
@@ -273,8 +315,36 @@ class QueueAwarePlayer(
     }
 
     override fun setMediaItems(mediaItems: List<MediaItem>) {
+        // 单 tap 双 playInternal 根因修复（2026-11-21 冒烟 15:20/15:30 两进程实锤）：
+        // media3 session 把 MediaController.setMediaItem(item) 路由为
+        //   MediaSessionStub.setMediaItem → MediaSessionImpl.onSetMediaItemsOnHandler
+        //   (ImmutableList.of(item), -1, pos) → player.setMediaItems([item], …)
+        // （media3-session 1.4.1 字节码验证；setMediaItem(MediaItem) override **永不**
+        // 经由 session IPC 调到，pendingLiveUri 的唯一写入点因此被绕过）。
+        // 旧行为：syncDelegatePlaylist([live],0) → delegate 全占位 → delegateLiveIndices
+        // 空 → setDelegatePlaylist(pendingLiveUri=null) → live 直链被抹成空占位
+        // （实锤日志 syncState op=set size=1 live=1 uris=[<blank>]）→ 随后的 c.play()
+        // 落进 blank 窗口分支 → playQueueItemAt → **第二次完整 playInternal**。
+        // 修复：desired 列表携带 live 直链 = session 路由的 setMediaItem → 与
+        // setMediaItem(MediaItem) override 同口径处理（捕获 pendingLiveUri + live 项
+        // 上 delegate + 按队列占位重建），live URI 不再丢失，blank 分支不再误触发。
+        val live = sessionRoutedLiveItem(mediaItems)
+        if (live != null) {
+            pendingLiveUri = liveUriOf(live)
+            wrappedPlayer.setMediaItem(live)
+            syncDelegatePlaylist(CarPlaylistSync.mediaItems(queue.items.value), queue.currentIndex.value)
+            return
+        }
         syncDelegatePlaylist(mediaItems, 0)
     }
+
+    /**
+     * session 路由 setMediaItem 的判定（纯函数，供 JVM 反射守卫与单测钉住）：
+     * desired 列表里带真实 URI 的项 = MediaController.setMediaItem 走 onSetMediaItems
+     * 路由进来的 live 项；队列同步（CarPlaylistSync）产出的占位项全为空 URI，永不命中。
+     */
+    internal fun sessionRoutedLiveItem(items: List<MediaItem>): MediaItem? =
+        items.firstOrNull { liveUriOf(it) != null }
 
     override fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean) {
         setMediaItems(mediaItems)

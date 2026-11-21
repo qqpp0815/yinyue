@@ -85,6 +85,47 @@ object PlayerController {
     private var connected = false
 
     /**
+     * 最近一次"自然过渡进空占位项"时旧窗口的真实停止位置（根因⑧配套）。
+     * 截断流=截断点，供 PlaybackCoordinator.onTrackEnded 提前结束判定——
+     * 进入占位窗口后轮询位置已≈0，不可用。读后即清（consume）；
+     * playUrl/playMv/stopAndClear 一律清除，杜绝跨歌残留误判。
+     */
+    @Volatile
+    private var lastAutoAdvanceEndedPosMs: Long? = null
+
+    fun consumeAutoAdvanceEndedPosMs(): Long? {
+        val v = lastAutoAdvanceEndedPosMs
+        lastAutoAdvanceEndedPosMs = null
+        return v
+    }
+
+    /**
+     * 最近一次占位过渡信号（live→blank）发出的时刻（回声判定窗口用，见
+     * [PlaceholderAdvance.shouldIgnoreBlankEndedEcho]）。
+     */
+    @Volatile
+    private var lastPlaceholderAdvanceAtMs: Long = 0L
+
+    /**
+     * 服务端占位过渡回调（QueueAwarePlayer 服务 listener，同进程直调）：
+     * 当前曲自然播完、播放器自动过渡进空占位项 = "曲目播完"信号。
+     * [oldWindowStopPosMs] = 旧窗口真实停止位置（截断流=截断点），供 onTrackEnded
+     * 提前结束判定。为什么不走应用侧 onPositionDiscontinuity：装机实测（2026-11-21
+     * 15:23 会话）session IPC 会**丢弃/coalesce 连续过渡事件**——live→blank 的 advance
+     * 在 controller 侧完全没送达（服务端同进程两次都收到），靠它发信号会随机漏发。
+     * 服务端同进程事件可靠，由此统一发信号；应用侧仅保留既有状态同步。
+     */
+    fun onPlaceholderAdvanceFromService(oldWindowStopPosMs: Long) {
+        lastAutoAdvanceEndedPosMs = oldWindowStopPosMs
+        lastPlaceholderAdvanceAtMs = System.currentTimeMillis()
+        android.util.Log.i(
+            "YY-DEBUG",
+            "自然过渡进占位项（live→blank，服务端捕获）= 前一曲播完 @${oldWindowStopPosMs}ms → 暂停+走续播链",
+        )
+        _ended.tryEmit(Unit)
+    }
+
+    /**
      * 车机 focus 乱序保护（用户报告"车机下一首后暂停，需要点播放才能恢复"，2026-11-07）：
      * NEXT 切歌瞬间，车载系统迟到的 AUDIO_FOCUS_LOSS 事件会把刚起播的新歌误暂停。
      * 切歌后 3s 窗口内的 focus-loss 自动恢复播放（每次起播最多恢复 2 次，防循环）；
@@ -153,11 +194,37 @@ object PlayerController {
                         buffering = playbackState == Player.STATE_BUFFERING,
                         durationMs = if (c.duration > 0) c.duration else 0,
                     )
-                    if (playbackState == Player.STATE_ENDED) _ended.tryEmit(Unit)
+                    if (playbackState == Player.STATE_ENDED) {
+                        // 占位过渡 ENDED 回声抑制（第 2 轮冒烟 item4 实锤，2026-11-22）：
+                        // live→blank 过渡瞬间播放器已在播 10ms 静音期，服务端 pause 常晚于
+                        // 该窗口落地 → 控制器仍收到 STATE_ENDED（duration≈10ms）。"曲目播完"
+                        // 已由占位过渡信号（onPlaceholderAdvanceFromService）发出，这条
+                        // ENDED 只是回声——它在 playInternal 置 switching=true 之前重入
+                        // onTrackEnded → 二次 nextTrack 连跳两首（起风了→晚风被 21ms 后的
+                        // 占位 ENDED 抢跳成山水之间）。近窗无占位过渡信号的空占位 ENDED
+                        // 不抑制：那是"过渡拦截链失效快速烧穿"的兜底信号，必须放行。
+                        val curUri = c.currentMediaItem?.localConfiguration?.uri?.toString()
+                        val blank = PlaceholderAdvance.isBlankPlaceholderUri(curUri)
+                        val echoWindow = System.currentTimeMillis() - lastPlaceholderAdvanceAtMs <
+                            PlaceholderAdvance.PLACEHOLDER_ADVANCE_ECHO_WINDOW_MS
+                        if (PlaceholderAdvance.shouldIgnoreBlankEndedEcho(blank, echoWindow)) {
+                            android.util.Log.i(
+                                "YY-DEBUG",
+                                "占位项 ENDED 回声忽略（近 ${PlaceholderAdvance.PLACEHOLDER_ADVANCE_ECHO_WINDOW_MS}ms " +
+                                    "已发过占位过渡信号，播完判定以该信号为准）",
+                            )
+                        } else {
+                            _ended.tryEmit(Unit)
+                        }
+                    }
                 }
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     _state.value = _state.value.copy(currentUrl = mediaItem?.localConfiguration?.uri?.toString())
                 }
+                // 注意：这里不监听 onPositionDiscontinuity 做"曲目播完"判定——session IPC 会
+                // 丢弃/coalesce 连续过渡事件（2026-11-21 装机实测，live→blank advance 在
+                // controller 侧未送达），信号统一由 QueueAwarePlayer 服务端 listener 直调
+                // onPlaceholderAdvanceFromService（同进程可靠）。
                 override fun onRepeatModeChanged(repeatMode: Int) {
                     _state.value = _state.value.copy(repeatMode = repeatMode)
                 }
@@ -226,6 +293,7 @@ object PlayerController {
         // 换歌：位置从 0 开始（否则进度条会在新歌开头短暂停在上一首的位置）；清掉 seek 回落保护
         seekHold.reset()
         _position.value = 0
+        lastAutoAdvanceEndedPosMs = null
         com.yinyue.player.domain.play.PlaybackQueue.setCurrentCover(coverUrl)
         playStartedAtMs = System.currentTimeMillis()
         focusLossResumes = 0
@@ -267,6 +335,7 @@ object PlayerController {
         val epoch = nextEpoch()
         seekHold.reset()
         _position.value = startPositionMs.coerceAtLeast(0)
+        lastAutoAdvanceEndedPosMs = null
         com.yinyue.player.domain.play.PlaybackQueue.setCurrentCover(coverUrl)
         playStartedAtMs = System.currentTimeMillis()
         focusLossResumes = 0
@@ -345,6 +414,7 @@ object PlayerController {
         _state.value = _state.value.copy(epoch = nextEpoch())
         c.stop()
         seekHold.reset()
+        lastAutoAdvanceEndedPosMs = null
         _position.value = 0
         _state.value = _state.value.copy(isPlaying = false, durationMs = 0, currentUrl = null)
     }
@@ -358,6 +428,12 @@ object PlayerController {
     ) = onMain {
         val c = controller ?: return@onMain
         if (c.mediaItemCount == 0) return@onMain
+        // 空路径守卫（与 playUrl 同款，根因⑦/⑧）：MV 复核路径的 audioUrl 来自解析，
+        // 可能为空——空 URI 会被 DefaultDataSource 当本地文件打开（FileDataSource("") ENOENT）
+        if (PlaceholderAdvance.isBlankPlaceholderUri(url)) {
+            android.util.Log.e("YY-DEBUG", "replaceCurrentMediaItem 拒绝空 URL title=$title")
+            return@onMain
+        }
         val index = c.currentMediaItemIndex
         val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
         runCatching { c.replaceMediaItem(index, item) }
