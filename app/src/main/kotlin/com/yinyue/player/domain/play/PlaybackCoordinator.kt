@@ -146,6 +146,15 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private var playingCacheUrl: String? = null
 
     /**
+     * 起播时长校验剔除的链（按歌分组，2026-11-20 真机实锤）：kw 对九张机稳定返回
+     * 205s 剪辑版（查找表 244s），元数据谎报时长骗过候选侧 ±5s 窗口，每次竞速都赢
+     * → 每次起播先白放 1.5-2s 错版本再被 ±5s 校验剔除 → "链接跳几次、时长变几次"。
+     * 剔除过的 link.id 在本歌后续起播中不再进候选（下次点歌直接从其余候选竞速，
+     * 首次起播即正确源）；换歌自然隔离（key=musicId），Map 有界（=曲库数）。
+     */
+    private val durationRejectedBySong = java.util.concurrent.ConcurrentHashMap<Long, MutableSet<Long>>()
+
+    /**
      * 播放中错误断点重竞速计数（2026-11-15 真机日志）：起播成功后播到中途/尾部的错误
      * （缓存 span 被删 FILE_NOT_FOUND、CDN 断流等）旧版无任何恢复路径——播放器停在 IDLE
      * 直到用户手动点播放。监听错误流后同曲从当前位置重走解析链，上限 2 次防死循环。
@@ -791,7 +800,10 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             .filter { localFileOf(it) == null && !linkArtistMatchesEntity(it, music) }
             .take(3)
         var attemptedAny = 0
-        val remoteCands = remoteOriginal + remoteCovers
+        // 时长校验剔除过的链不再进候选（见 durationRejectedBySong 注释）：kw 205s 剪辑版
+        // 元数据谎报骗过候选窗口，不剔除的话每次竞速都赢、每次都白放几秒再被踢。
+        val rejectedHere = durationRejectedBySong[musicId] ?: emptySet<Long>()
+        val remoteCands = pruneDurationRejected(remoteOriginal + remoteCovers, rejectedHere) { it.id }
 
         suspend fun playResolved(
             link: AudioLink,
@@ -818,8 +830,20 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             // 与原曲本就有 ±15s 内容差异，兜底"有得听就行"）。
             run {
                 val streamDur = PlayerController.state.value.durationMs
-                // 查找表基准复用 playInternal 开头的 lookup 结果（会话缓存命中，无二次查询）
-                val baseline = baselineDuration ?: 0L
+                // 校验基准现取现用（2026-11-20 真机实锤）：playInternal 开头捕获的基准可能
+                // 早于后台校准回填——九张机捕获实体聚合 220s，校准 244s 在校验前已落会话表，
+                // 校验却用 220s；大鱼捕获 295s、校准 317s，313s 流本应一次通过（差 4s）却被
+                // 295s 冤枉剔除 → 整轮重试。校验时刻重读会话表（0 网络 0 阻塞），校准晚到即生效。
+                val liveBaseline = StandardDurationResolver.instantBaseline(
+                    music.songName, music.artistName, music.durationMs,
+                )
+                val baseline = pickCheckBaseline(baselineDuration, liveBaseline) ?: 0L
+                if (liveBaseline != null && baselineDuration != null && liveBaseline != baselineDuration) {
+                    android.util.Log.i(
+                        "YY-END",
+                        "校验基准更新（校准晚到生效）：${baselineDuration / 1000}s → ${liveBaseline / 1000}s「${music.songName}」",
+                    )
+                }
                 if (baseline > 30_000L && streamDur > 1_000L) {
                     val dev = if (streamDur > baseline) streamDur - baseline else baseline - streamDur
                     if (dev > 5_000L) {
@@ -828,6 +852,9 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                             "时长偏差 stream=${streamDur / 1000}s vs 查找表=${baseline / 1000}s" +
                                 "（差 ${dev / 1000}s）「${music.songName}」@${link.platform} 剔除候选重试",
                         )
+                        // 本歌会话内记仇：该链不再进候选（元数据谎报，竞速永远会再选它）
+                        durationRejectedBySong.getOrPut(musicId) { java.util.Collections.synchronizedSet(HashSet<Long>()) }
+                            .add(link.id)
                         SourceHealth.clearLock(context, link.id)
                         return false
                     }
@@ -985,7 +1012,13 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                     val resolved = attempt.resolved
                     tried.add(link.id)
                     _nowPlaying.value = _nowPlaying.value.copy(switching = true)
-                    if (playResolved(link, resolved, startPosition, deadlineAt)) {
+                    // 慢轮胜者是探测层**已证可播**的链（2026-11-20 真机实锤：慢轮检测 2.9-4.2s
+                    // 吃光全局预算后，3-6 条可播链的 playResolved 拿着已耗尽的 deadline 瞬间
+                    // 失败 → "全部候选失败" → 2s 抖动重试整轮重来 → 九张机两轮被时长剔除后
+                    // 直接 autoSkip）。可播链的起播窗口从本尝试时刻重新起算（与抖动重试同等
+                    // 额度）——预算纪律管"多久找到可播"，不拦"可播了却没播"。
+                    val attemptDeadline = System.currentTimeMillis() + AWAIT_START_TIMEOUT_MS
+                    if (playResolved(link, resolved, startPosition, attemptDeadline)) {
                         android.util.Log.i("YY-SPEED", "慢速补试成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
                         return
                     }
@@ -1387,6 +1420,21 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     companion object {
         /** 起播等待上限（毫秒）：切歌 3~5s 目标；超时后按「是否已有缓冲」判定慢或死） */
         const val AWAIT_START_TIMEOUT_MS = 2_500L
+
+        /**
+         * 起播时长校验基准的选择（纯函数，2026-11-20 真机实锤配套）：
+         * live = 校验时刻现读的会话表值（后台校准晚到即生效，更可信）；
+         * captured = playInternal 开头捕获的快照。live 存在必优先——大鱼案例：
+         * 捕获 295s（校验用它冤枉剔除 313s 流），校准 317s 落地后 313 vs 317 仅差 4s 应一次通过。
+         */
+        internal fun pickCheckBaseline(captured: Long?, live: Long?): Long? = live ?: captured
+
+        /**
+         * 时长校验剔除过的链不再进候选（纯函数； kw 205s 剪辑版元数据谎报，
+         * 不剔除则每次竞速都赢、每次都白放几秒再被踢，即用户实测"链接跳几次"）。
+         */
+        internal fun <T> pruneDurationRejected(cands: List<T>, rejectedIds: Set<Long>, idOf: (T) -> Long): List<T> =
+            if (rejectedIds.isEmpty()) cands else cands.filter { idOf(it) !in rejectedIds }
         const val AWAIT_POLL_MS = 50L
         /** 竞速预算：抢跑窗口，抢不到就让慢轮接手（压缩后慢轮有预算跑满 2-3 轮） */
         const val FAST_RACE_BUDGET_MS = 1_600L
