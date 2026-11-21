@@ -954,15 +954,19 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         val raceIdeal = if (rapid) FAST_RACE_BUDGET_MS / 2 else FAST_RACE_BUDGET_MS
         // 竞速占用 min(剩余预算, 2s)：给慢轮与起播留足余量，冷启动首播也不越过全局预算
         val raceBudget = budgetWithin(deadlineAt, raceIdeal, 400L)
-        val winner = if (raceBudget == null) {
+        // 带亚军竞速（根因④，2026-11-21 模拟器复现实锤）：连切模式砍掉慢轮/抖动重试，
+        // 冠军被时长校验剔除后唯一救场就是竞速时就地保留的亚军（已解析已探测，毫秒级接播）
+        val ranked = if (raceBudget == null) {
             android.util.Log.i("YY-SPEED", "竞速跳过：全局预算仅剩 ${remainingBootMs(deadlineAt)}ms")
-            null
+            emptyList()
         } else {
-            SourceResolution.fastRace(context, raceLinks, music, budgetMs = raceBudget)
+            SourceResolution.fastRaceRanked(context, raceLinks, music, budgetMs = raceBudget)
         }
+        val winner = ranked.firstOrNull()
         android.util.Log.i(
             "YY-SPEED",
-            "竞速解析 ${System.currentTimeMillis() - raceT0}ms → ${winner?.link?.platform ?: "无可播"}，候选=${raceLinks.size}",
+            "竞速解析 ${System.currentTimeMillis() - raceT0}ms → ${winner?.link?.platform ?: "无可播"}，" +
+                "候选=${raceLinks.size}，亚军=${ranked.size - 1}",
         )
         val tried = HashSet<Long>()
         if (winner != null) {
@@ -977,7 +981,22 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             // 起播失败 ≠ 音源失效：只丢掉这条（可能已过期的）锁定直链，让下轮重新取链；
             // 不标 EXPIRED —— 否则"慢但可用"的源会被误判为失效而切到音源2（超时只降级放行的口径）。
             SourceHealth.clearLock(context, winner.link.id)
-
+            // 亚军接播（连切×时长剔除的唯一救场）：冠军被 ±5s 时长校验剔除（kw 89s/205s
+            // 片段元数据谎报）后，按就绪顺序就地试亚军——连切砍掉了慢轮，没有这条就是
+            // "全部候选失败" 1 秒判死 → 兜底/autoSkip（用户实测"链接跳几次、时长变几次"）。
+            for (runner in runnerUpAttempts(ranked, tried)) {
+                tried.add(runner.link.id)
+                _nowPlaying.value = _nowPlaying.value.copy(switching = true)
+                if (playResolved(runner.link, runner.resolved, startPosition, slowAttemptDeadlineAt(System.currentTimeMillis()))) {
+                    android.util.Log.i("YY-SPEED", "竞速亚军接播成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
+                    return
+                }
+                if (supersededByNewerRequest(lastStartEpoch)) {
+                    android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（亚军接播分支）")
+                    return
+                }
+                SourceHealth.clearLock(context, runner.link.id)
+            }
         }
 
         // ③ 慢速补试：并行全量检测，串行起播（最多 3 轮，且总时长不越过全局预算）。
@@ -1455,6 +1474,16 @@ class PlaybackCoordinator private constructor(private val context: Context) {
          */
         internal fun <T> pruneDurationRejected(cands: List<T>, rejectedIds: Set<Long>, idOf: (T) -> Long): List<T> =
             if (rejectedIds.isEmpty()) cands else cands.filter { idOf(it) !in rejectedIds }
+
+        /**
+         * 竞速亚军接播序列（纯函数，根因④配套）：冠军被时长校验剔除后按就绪顺序试
+         * 亚军，跳过已试过的链（冠军）——连切模式砍掉慢轮后的唯一救场路径。
+         */
+        internal fun runnerUpAttempts(
+            ranked: List<SourceResolution.Attempt>,
+            tried: Set<Long>,
+        ): List<SourceResolution.Attempt> =
+            ranked.drop(1).filter { it.link.id !in tried }
         const val AWAIT_POLL_MS = 50L
         /** 竞速预算：抢跑窗口，抢不到就让慢轮接手（压缩后慢轮有预算跑满 2-3 轮） */
         const val FAST_RACE_BUDGET_MS = 1_600L

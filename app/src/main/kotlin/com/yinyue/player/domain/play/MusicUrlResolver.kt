@@ -184,12 +184,31 @@ class MusicUrlResolver private constructor(private val context: Context) {
         music: MusicEntity?,
         batchSize: Int = 8,
         budgetMs: Long = RESOLVE_RACE_BUDGET_MS,
-    ): Pair<AudioLink, Resolved>? {
-        if (links.isEmpty()) return null
+    ): Pair<AudioLink, Resolved>? =
+        resolveRankedPlayable(links, music, batchSize, budgetMs, maxResults = 1).firstOrNull()
+
+    /**
+     * 竞速但保留亚军（根因④修复，2026-11-21 模拟器复现实锤）：连切模式（用户 3s 内连续
+     * 切歌）砍掉慢轮/抖动重试，冠军被起播时长校验剔除后唯一的救场就是竞速时就地保留的
+     * 已解析已探测亚军——kw 对红昭愿返回 89s 片段（元数据谎报），起播 ~1s 被 ±5s 剔除，
+     * 旧版亚军在 receive 冠军后立即 cancelChildren 被杀 → "全部候选失败" 1 秒判死 →
+     * 兜底/autoSkip，即用户实测"链接跳几次、时长变几次才稳定"。
+     * 收集按就绪先后排序，最多 [maxResults] 条；冠军之后最多再等 [postWinnerGraceMs]
+     * 宽限（亚军解析通常与冠军几乎同时完成），收满/通道关闭/宽限到期即止。
+     */
+    suspend fun resolveRankedPlayable(
+        links: List<AudioLink>,
+        music: MusicEntity?,
+        batchSize: Int = 8,
+        budgetMs: Long = RESOLVE_RACE_BUDGET_MS,
+        maxResults: Int = 3,
+        postWinnerGraceMs: Long = 900L,
+    ): List<Pair<AudioLink, Resolved>> {
+        if (links.isEmpty() || maxResults <= 0) return emptyList()
         val batch = links.take(batchSize)
         val raceId = raceCounter.incrementAndGet()
         val raceStartedAt = System.currentTimeMillis()
-        var winner: Pair<AudioLink, Resolved>? = null
+        val ranked = ArrayList<Pair<AudioLink, Resolved>>(maxResults)
         withTimeoutOrNull(budgetMs) {
             coroutineScope {
                 val alive = Channel<Pair<AudioLink, Resolved>>(Channel.UNLIMITED)
@@ -217,12 +236,30 @@ class MusicUrlResolver private constructor(private val context: Context) {
                         finishOne()
                     }
                 }
-                winner = alive.receiveCatching().getOrNull()
+                var firstAt = -1L
+                while (ranked.size < maxResults) {
+                    val item = if (firstAt < 0L) {
+                        // 冠军：无宽限上限（外层 withTimeoutOrNull 兜底预算）
+                        alive.receiveCatching().getOrNull()
+                    } else {
+                        // 亚军：冠军落地后只等 [postWinnerGraceMs]，等不到就带着已到手的名次收场
+                        val grace = postWinnerGraceMs - (System.currentTimeMillis() - firstAt)
+                        if (grace <= 0) break
+                        withTimeoutOrNull(grace) { alive.receiveCatching().getOrNull() } ?: break
+                    }
+                    if (item == null) break // 通道关闭（全部候选已出结论）
+                    if (firstAt < 0L) firstAt = System.currentTimeMillis()
+                    ranked.add(item)
+                }
                 coroutineContext.cancelChildren()
             }
         }
-        Log.i("YY-PROBE", "race#$raceId ${System.currentTimeMillis() - raceStartedAt}ms winner=${winner?.first?.platform ?: "none"}")
-        return winner
+        Log.i(
+            "YY-PROBE",
+            "race#$raceId ${System.currentTimeMillis() - raceStartedAt}ms " +
+                "winner=${ranked.firstOrNull()?.first?.platform ?: "none"} runners=${ranked.size - 1}",
+        )
+        return ranked
     }
 
     suspend fun resolveAllPlayable(

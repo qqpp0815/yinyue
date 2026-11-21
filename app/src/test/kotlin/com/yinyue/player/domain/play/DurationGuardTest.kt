@@ -151,6 +151,51 @@ class DurationGuardTest {
         assertEquals(listOf(130L, 131L), secondAttempt)
     }
 
+    // ---------- 根因④：连切×时长剔除的亚军接播 ----------
+
+    private fun attempt(id: Long, url: String): SourceResolution.Attempt {
+        val link = com.yinyue.player.data.db.entity.AudioLink(
+            id = id,
+            musicId = 1,
+            scriptId = "s",
+            platform = "kw",
+            remoteTrackId = "t$id",
+            priorityScore = 0,
+            scriptPriority = 0,
+            responseTimeMs = null,
+            originTag = -1,
+            durationMs = null,
+        )
+        val resolved = MusicUrlResolver.Resolved(
+            url = url, scriptId = "s", scriptPriority = 0, responseTimeMs = 0,
+            quality = com.yinyue.player.data.source.model.QualityType.K128,
+        )
+        return SourceResolution.Attempt(link, resolved)
+    }
+
+    @Test
+    fun `根因④ 冠军被剔除后亚军按就绪顺序接播`() {
+        // 真机/模拟器复现现场：race 冠军 kw(89s 片段) 被时长校验剔除，亚军立即接播
+        val ranked = listOf(attempt(11L, "http://kw/89s"), attempt(12L, "http://wy/244s"), attempt(13L, "http://tx/244s"))
+        val tried = setOf(11L)
+        val ups = PlaybackCoordinator.runnerUpAttempts(ranked, tried)
+        assertEquals(listOf("http://wy/244s", "http://tx/244s"), ups.map { it.resolved.url })
+    }
+
+    @Test
+    fun `根因④ 亚军接播跳过已试过的链`() {
+        val ranked = listOf(attempt(11L, "a"), attempt(12L, "b"), attempt(13L, "c"))
+        val tried = setOf(11L, 12L) // 冠军 + 已接播失败的 12
+        val ups = PlaybackCoordinator.runnerUpAttempts(ranked, tried)
+        assertEquals(listOf("c"), ups.map { it.resolved.url })
+    }
+
+    @Test
+    fun `根因④ 仅冠军无亚军时接播序列为空（原行为回退慢轮）`() {
+        val ranked = listOf(attempt(11L, "a"))
+        assertTrue(PlaybackCoordinator.runnerUpAttempts(ranked, setOf(11L)).isEmpty())
+    }
+
     // ---------- 会话表清理 ----------
 
     private val seededKeys = mutableListOf<String>()

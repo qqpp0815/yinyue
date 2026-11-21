@@ -33,6 +33,24 @@ object SourceResolution {
         return Attempt(winner.first, winner.second)
     }
 
+    /**
+     * 快速竞速（带亚军，根因④修复 2026-11-21）：并行解析+探测，按就绪顺序返回最多
+     * [maxResults] 条已解析可播链。冠军被起播时长校验剔除后，亚军**就地接播**——
+     * 连切模式（用户 3s 内连续切歌）砍掉慢轮/抖动重试，没有亚军就没有任何救场路径，
+     * "全部候选失败" 1 秒判死 → 兜底/autoSkip（kw 89s 片段骗过元数据、九张机跳歌实锤）。
+     */
+    suspend fun fastRaceRanked(
+        context: Context,
+        links: List<AudioLink>,
+        music: MusicEntity?,
+        budgetMs: Long = PlaybackCoordinator.FAST_RACE_BUDGET_MS,
+        batchSize: Int = PlaybackCoordinator.MAX_REMOTE_ATTEMPTS,
+        maxResults: Int = 3,
+    ): List<Attempt> =
+        MusicUrlResolver.get(context)
+            .resolveRankedPlayable(links, music, batchSize, budgetMs, maxResults)
+            .map { Attempt(it.first, it.second) }
+
     /** 慢速补试：并行全量检测，按就绪先后返回可播列表 */
     suspend fun slowRace(
         context: Context,
