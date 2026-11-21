@@ -43,6 +43,11 @@ class DurationGuardTest {
     }
 
     @Test
+    fun `根因② live 与 captured 相同也稳定返回`() {
+        assertEquals(244_000L, PlaybackCoordinator.pickCheckBaseline(captured = 244_000L, live = 244_000L))
+    }
+
+    @Test
     fun `根因② 两者皆空则跳过校验`() {
         assertNull(PlaybackCoordinator.pickCheckBaseline(captured = null, live = null))
     }
