@@ -689,7 +689,9 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         override fun keys(): List<String> = map.keys.toList()
     }
     companion object {
-        private const val MAX_SCRIPTS = 50
+        // 80（2026-11-22）：批量探测可用源 66+ 而旧上限 50 + 单轮导 30 + 同名替换不新增，
+    // 用户要源多样性（音源越多复现概率越大）——池上限提到 80，引擎按需加载不致风暴
+    private const val MAX_SCRIPTS = 80
         private const val MAX_SCRIPT_BYTES = 9_000_000 // 对齐 lx 在线导入大小上限
 
         /** 加载失败后的冷却时间：冷却期内不再尝试加载该脚本（避免每次操作都等 12s 超时） */

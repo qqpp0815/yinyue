@@ -43,7 +43,9 @@ data class SourceProbeResult(
 
 object SourceBatchProber {
     private const val MAX_CANDIDATES = 300
-    private const val MAX_IMPORTS = 30
+    // 60（2026-11-22）：可用 66 只导入 30 是用户指出的缺陷——硬上限把 36 条已探活的源
+    // 白白丢弃。60 + 同名跳过（净新增口径）+ 池上限 80，平衡源覆盖与引擎加载风暴
+    private const val MAX_IMPORTS = 60
     private const val PROBE_CONCURRENCY = 4
     private const val ENGINE_TIMEOUT_MS = 8_000L
 
@@ -65,11 +67,34 @@ object SourceBatchProber {
 
     private val semaphore = Semaphore(PROBE_CONCURRENCY)
 
+    /**
+     * 导入选择（纯函数，2026-11-22 用户指出"可用 66 只导入 30"缺陷配套）：
+     * ① 同名候选跳过——同名在 importScriptForProbe 是原地覆盖不新增，不跳过则探测
+     * 结果"导入 30"全为同名头部替换，源池零增长（5 个候选仓库互相搬运同名源）；
+     * ② 排序：平台覆盖数降序 → 最快响应时间升序；③ [maxImports] 截断。
+     */
+    internal fun selectForImport(
+        healthy: List<CandidateScript>,
+        existingNames: Set<String>,
+        maxImports: Int,
+    ): List<CandidateScript> =
+        healthy
+            .filter { candidate ->
+                val n = candidate.headerName?.trim()?.lowercase()
+                n.isNullOrEmpty() || n !in existingNames
+            }
+            .sortedWith(
+                compareByDescending<CandidateScript> { it.platforms.size }
+                    .thenBy { it.platforms.minOf { probe -> probe.responseTimeMs } },
+            )
+            .take(maxImports)
+
     suspend fun probeAndImport(context: Context): SourceProbeResult = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val manager = ScriptManager.get(appContext)
         val existing = manager.allScriptsOnce()
         val importedUrls = existing.mapNotNull { it.sourceUrl }.toHashSet()
+        val existingNames = existing.map { it.name.trim().lowercase() }.toHashSet()
 
         progress.value = SourceProbeProgress(phase = SourceProbePhase.FETCHING)
         val candidates = try {
@@ -122,6 +147,7 @@ object SourceBatchProber {
                                 failures++
                             } else {
                                 healthy += candidate.copy(
+                                    headerName = passed.headerName,
                                     scriptText = passed.scriptText,
                                     platforms = passed.platforms,
                                 )
@@ -139,12 +165,7 @@ object SourceBatchProber {
             }.awaitAll()
         }
 
-        val ranked = healthy
-            .sortedWith(
-                compareByDescending<CandidateScript> { it.platforms.size }
-                    .thenBy { it.platforms.minOf { probe -> probe.responseTimeMs } },
-            )
-            .take(MAX_IMPORTS)
+        val ranked = selectForImport(healthy, existingNames, MAX_IMPORTS)
             .mapIndexed { index, item -> item to index }
         progress.value = progress.value.copy(
             phase = SourceProbePhase.IMPORTING,
@@ -153,9 +174,15 @@ object SourceBatchProber {
         )
 
         var imported = 0
+        var sameNameSkipped = 0
         for ((item, rank) in ranked) {
-            // 候选去重由 importScriptForProbe 的"同名替换"兜底（existing meta 查询不再带
-            // 脚本全文，内容级 digest 已失效——重复候选会原地覆盖而非新增，行为正确）
+            // 同名候选已在 selectForImport 预过滤（净新增口径）：漏网的（竞态）由
+            // importScriptForProbe 的"同名替换"兜底——原地覆盖不新增，行为正确
+            val headerNameLower = item.headerName?.trim()?.lowercase()
+            if (headerNameLower != null && headerNameLower in existingNames) {
+                sameNameSkipped++
+                continue
+            }
             val entity = runCatching {
                 manager.importScriptForProbe(item.scriptText, item.url, rank)
             }.getOrNull()
@@ -175,7 +202,8 @@ object SourceBatchProber {
             phase = SourceProbePhase.DONE,
             done = ranked.size,
             total = ranked.size,
-            current = "可用 ${healthy.size}，导入 $imported",
+            current = "可用 ${healthy.size}，导入 $imported" +
+                (if (sameNameSkipped > 0) "，同名跳过 $sameNameSkipped" else ""),
             imported = imported,
             healthy = healthy.size,
             failureSummary = failureReasons.entries
@@ -222,8 +250,6 @@ object SourceBatchProber {
         }
     }
 
-    private fun versionKey(path: String): String = path.substringAfterLast('/')
-
     private suspend fun loadPlatformInfos(): List<PlatformInfo> = coroutineScope {
         SourceRegistry.all().map { provider ->
             async {
@@ -247,6 +273,7 @@ object SourceBatchProber {
             return ProbeOutcome("", emptyList())
         }
         Log.i("SourceBatch", "candidate loaded ${candidate.name}")
+        val headerName = runCatching { LxScriptHeaderParser.parse(text).name }.getOrNull()
         val engine = LxScriptEngine(
             allowedHosts = emptySet(),
             defaultRequestTimeoutMs = ENGINE_TIMEOUT_MS,
@@ -264,7 +291,7 @@ object SourceBatchProber {
             if (supported.isEmpty()) {
                 Log.w("SourceBatch", "no supported platforms ${candidate.name}")
                 failureReasons.merge("no supported platforms", 1, Int::plus)
-                return ProbeOutcome(text, emptyList())
+                return ProbeOutcome(text, emptyList(), headerName)
             }
 
             coroutineScope {
@@ -294,7 +321,7 @@ object SourceBatchProber {
                     }
                 }.awaitAll().filterNotNull()
             }
-                .let { ProbeOutcome(text, it) }
+                .let { ProbeOutcome(text, it, headerName) }
         } finally {
             engine.close()
         }
@@ -329,9 +356,10 @@ object SourceBatchProber {
     }
 }
 
-private data class CandidateScript(
+internal data class CandidateScript(
     val name: String,
     val url: String,
+    val headerName: String? = null,
     val scriptText: String = "",
     val platforms: List<PlatformProbe> = emptyList(),
 )
@@ -341,7 +369,7 @@ private data class PlatformInfo(
     val musicInfoJson: String,
 )
 
-private data class PlatformProbe(
+internal data class PlatformProbe(
     val platform: String,
     val responseTimeMs: Long,
 )
@@ -349,6 +377,7 @@ private data class PlatformProbe(
 private data class ProbeOutcome(
     val scriptText: String,
     val platforms: List<PlatformProbe>,
+    val headerName: String? = null,
 )
 
 private fun String.urlEncodedPath(): String =
