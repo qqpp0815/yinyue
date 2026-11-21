@@ -196,6 +196,44 @@ class DurationGuardTest {
         assertTrue(PlaybackCoordinator.runnerUpAttempts(ranked, setOf(11L)).isEmpty())
     }
 
+    // ---------- 根因⑤：连切但本次有时长剔除 → 保留慢轮 ----------
+
+    @Test
+    fun `根因⑤ 连切无剔除仍跳慢轮（快速找歌体验不变）`() {
+        assertTrue(PlaybackCoordinator.skipSlowRoundForRapid(rapid = true, hadDurationReject = false))
+    }
+
+    @Test
+    fun `根因⑤ 连切但本次有时长剔除不得跳慢轮（真机山水之间 229s-200s-213s 三条坏链烧尽后跳歌）`() {
+        assertFalse(PlaybackCoordinator.skipSlowRoundForRapid(rapid = true, hadDurationReject = true))
+    }
+
+    @Test
+    fun `根因⑤ 非连切恒不跳慢轮（剔除与否都一样）`() {
+        assertFalse(PlaybackCoordinator.skipSlowRoundForRapid(rapid = false, hadDurationReject = false))
+        assertFalse(PlaybackCoordinator.skipSlowRoundForRapid(rapid = false, hadDurationReject = true))
+    }
+
+    // ---------- 根因⑥：冷启动引擎未就绪 → 兜底前等待重试 ----------
+
+    @Test
+    fun `根因⑥ 整链没尝试过脚本且引擎未满载 → 等待引擎后重试`() {
+        // 真机 09:36 情歌现场：4 条候选，tx/wy/kg attempted=false（引擎缺失），kw 超时
+        assertTrue(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = true, hasScript = true, loaded = 2, total = 13))
+    }
+
+    @Test
+    fun `根因⑥ 已尝试过脚本 → 直接按原口径走（引擎等待不兜底掩盖真实失败）`() {
+        assertFalse(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = false, hasScript = true, loaded = 2, total = 13))
+    }
+
+    @Test
+    fun `根因⑥ 无脚本或引擎已满载 → 不等待`() {
+        assertFalse(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = true, hasScript = false, loaded = 0, total = 13))
+        assertFalse(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = true, hasScript = true, loaded = 13, total = 13))
+        assertFalse(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = true, hasScript = true, loaded = 13, total = 0))
+    }
+
     // ---------- 会话表清理 ----------
 
     private val seededKeys = mutableListOf<String>()

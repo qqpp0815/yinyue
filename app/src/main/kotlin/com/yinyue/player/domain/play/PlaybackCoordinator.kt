@@ -804,6 +804,11 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 元数据谎报骗过候选窗口，不剔除的话每次竞速都赢、每次都白放几秒再被踢。
         val rejectedHere = durationRejectedBySong[musicId] ?: emptySet<Long>()
         val remoteCands = pruneDurationRejected(remoteOriginal + remoteCovers, rejectedHere) { it.id }
+        // 本歌本次起播是否发生过时长校验剔除（根因⑤，2026-11-21 真机 15:32 会话实锤）：
+        // 山水之间连按 5 次，每次撞上不同的 kw 坏链（229s→200s→213s），最后一次连切+
+        // 亚军烧尽+慢轮被连切砍掉 → 全部候选失败 634ms → YY-SKIP。剔除证明"元数据在
+        // 说谎、正确源在慢平台"，此时连切不得再砍慢轮——慢轮是找到正确源的唯一路径。
+        var hadDurationReject = false
 
         suspend fun playResolved(
             link: AudioLink,
@@ -855,6 +860,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                         // 本歌会话内记仇：该链不再进候选（元数据谎报，竞速永远会再选它）
                         durationRejectedBySong.getOrPut(musicId) { java.util.Collections.synchronizedSet(HashSet<Long>()) }
                             .add(link.id)
+                        hadDurationReject = true
                         SourceHealth.clearLock(context, link.id)
                         return false
                     }
@@ -1004,10 +1010,17 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 避免预算一紧张就绕过音源1直接跳 B站兜底。
         var slowRoundsRun = 0
         if (autoSwitch) {
-            // 连切模式：跳过慢轮（竞速失败就进兜底，本地缓存音轨秒起——慢轮的 5s+ 不可接受）
-            if (rapidSwitching(System.currentTimeMillis(), prevSwitchAtMs)) {
+            // 连切模式：跳过慢轮（竞速失败就进兜底，本地缓存音轨秒起——慢轮的 5s+ 不可接受）。
+            // 例外（根因⑤ 2026-11-21 真机实锤）：本次起播发生过时长校验剔除 = "元数据说谎、
+            // 正确源在慢平台"，连切再砍慢轮就是"剔除→全部候选失败→YY-SKIP"死亡螺旋
+            // （山水之间 229s→200s→213s 三条坏 kw 链烧尽后 wy 2.2s 进不了 1.2s 减半竞速窗）。
+            // 有剔除时连切保留慢轮——多花几秒换"听到正确的歌"，总好过跳歌。
+            if (skipSlowRoundForRapid(rapidSwitching(System.currentTimeMillis(), prevSwitchAtMs), hadDurationReject)) {
                 android.util.Log.i("YY-SPEED", "连切模式：跳过慢轮，直接兜底门禁")
             } else {
+                if (hadDurationReject && rapidSwitching(System.currentTimeMillis(), prevSwitchAtMs)) {
+                    android.util.Log.i("YY-SPEED", "连切模式但本次有时长剔除：保留慢轮找正确源")
+                }
             var remaining = remoteCands.filter { it.id !in tried }
             var round = 0
             while (remaining.isNotEmpty() && round < 3) {
@@ -1068,6 +1081,41 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         if (supersededByNewerRequest(lastStartEpoch)) {
             android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（兜底门禁前）")
             return
+        }
+        // 引擎未就绪闸门（根因⑥，2026-11-21 真机 09:36 会话情歌实锤）：冷启动 6.5s 内
+        // playInternal 已执行而 13 个脚本引擎只加载了部分，resolve 对未就绪平台
+        // attempted=false 静默跳过（resolve 引擎预算在"部分已加载"时给了 0）→ 候选池
+        // 实际只剩个别平台 → kw 手机网络 5s 超时 → B站兜底必现。进入兜底前若整链一次
+        // 脚本都没尝试过且引擎未满载，先等引擎加载（有界）再竞速重试一次，给正常源
+        // 自证机会——B站兜底只服务"真的无源"，不服务"引擎没来得及加载"。
+        if (engineNotReadyNeedsWait(tried.isEmpty(), hasScript, ScriptManager.get(context).loadedEngineIds().size, ScriptManager.get(context).enabledScripts().size)) {
+            val mgr = ScriptManager.get(context)
+            android.util.Log.i(
+                "YY-SPEED",
+                "引擎未就绪（${mgr.loadedEngineIds().size}/${mgr.enabledScripts().size}）：等待加载后竞速重试一次，不直接进兜底",
+            )
+            mgr.ensureEngines(mgr.enabledScripts().map { it.id }, ENGINE_WAIT_BOUNDED_MS)
+            val retryLinks = remoteCands.filter { it.id !in tried }
+            val retryRace = SourceResolution.fastRaceRanked(context, retryLinks, music, budgetMs = FAST_RACE_BUDGET_MS)
+            android.util.Log.i(
+                "YY-SPEED",
+                "引擎重试竞速 ${System.currentTimeMillis() - raceT0}ms → ${retryRace.firstOrNull()?.link?.platform ?: "无可播"}，" +
+                    "候选=${retryLinks.size}，亚军=${retryRace.size - 1}",
+            )
+            for (attempt in retryRace) {
+                if (attempt.link.id in tried) continue
+                tried.add(attempt.link.id)
+                _nowPlaying.value = _nowPlaying.value.copy(switching = true)
+                if (playResolved(attempt.link, attempt.resolved, startPosition, slowAttemptDeadlineAt(System.currentTimeMillis()))) {
+                    android.util.Log.i("YY-SPEED", "引擎重试接播成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
+                    return
+                }
+                if (supersededByNewerRequest(lastStartEpoch)) {
+                    android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（引擎重试分支）")
+                    return
+                }
+                SourceHealth.clearLock(context, attempt.link.id)
+            }
         }
         val canFallback = fallbackGateDecision(autoSwitch, hasScript, tried.isEmpty(), slowRoundsRun)
         if (canFallback) {
@@ -1484,6 +1532,23 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             tried: Set<Long>,
         ): List<SourceResolution.Attempt> =
             ranked.drop(1).filter { it.link.id !in tried }
+
+        /**
+         * 连切是否跳过慢轮（纯函数，根因⑤配套）：连切砍慢轮省时间，但本次起播发生过
+         * 时长校验剔除时不得砍——剔除证明元数据说谎、正确源在慢平台，慢轮是唯一救场。
+         */
+        internal fun skipSlowRoundForRapid(rapid: Boolean, hadDurationReject: Boolean): Boolean =
+            rapid && !hadDurationReject
+
+        /**
+         * 引擎未就绪是否需要等待（纯函数，根因⑥配套）：整链一次脚本都没尝试过
+         * （triedEmpty）+ 有脚本（hasScript）+ 引擎未满载（loaded < total）→ 等。
+         */
+        internal fun engineNotReadyNeedsWait(triedEmpty: Boolean, hasScript: Boolean, loaded: Int, total: Int): Boolean =
+            triedEmpty && hasScript && total > 0 && loaded < total
+
+        /** 引擎等待的有界预算（根因⑥：等引擎加载，不越过冷启动承诺太多） */
+        const val ENGINE_WAIT_BOUNDED_MS = 2_500L
         const val AWAIT_POLL_MS = 50L
         /** 竞速预算：抢跑窗口，抢不到就让慢轮接手（压缩后慢轮有预算跑满 2-3 轮） */
         const val FAST_RACE_BUDGET_MS = 1_600L

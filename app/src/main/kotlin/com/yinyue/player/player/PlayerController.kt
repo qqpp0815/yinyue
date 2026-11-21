@@ -214,6 +214,14 @@ object PlayerController {
         durationMs: Long? = null,
         coverUrl: String? = null,
     ): Int {
+        // 空路径守卫（根因⑦，2026-11-21 真机 09:36 会话实锤）：空/无 scheme 的 URI 会被
+        // DefaultDataSource 当本地文件打开 → FileDataSource.openLocalFile("") → ENOENT
+        // → 播放器 IDLE 死且无恢复。一律拒绝：返回当前 epoch 不动播放器，
+        // awaitStartWithin 等不到该 epoch 的起播事件 → 自然失败走下一候选。
+        if (url.isBlank() || url == "file://") {
+            android.util.Log.e("YY-DEBUG", "playUrl 拒绝空 URL（len=${url.length}）title=$title")
+            return lastStartEpoch
+        }
         val epoch = nextEpoch()
         // 换歌：位置从 0 开始（否则进度条会在新歌开头短暂停在上一首的位置）；清掉 seek 回落保护
         seekHold.reset()
