@@ -845,8 +845,8 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                     )
                 }
                 if (baseline > 30_000L && streamDur > 1_000L) {
-                    val dev = if (streamDur > baseline) streamDur - baseline else baseline - streamDur
-                    if (dev > 5_000L) {
+                    if (durationOffWithin(streamDur, baseline)) {
+                        val dev = if (streamDur > baseline) streamDur - baseline else baseline - streamDur
                         android.util.Log.w(
                             "YY-END",
                             "时长偏差 stream=${streamDur / 1000}s vs 查找表=${baseline / 1000}s" +
@@ -1017,7 +1017,7 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                     // 失败 → "全部候选失败" → 2s 抖动重试整轮重来 → 九张机两轮被时长剔除后
                     // 直接 autoSkip）。可播链的起播窗口从本尝试时刻重新起算（与抖动重试同等
                     // 额度）——预算纪律管"多久找到可播"，不拦"可播了却没播"。
-                    val attemptDeadline = System.currentTimeMillis() + AWAIT_START_TIMEOUT_MS
+                    val attemptDeadline = slowAttemptDeadlineAt(System.currentTimeMillis())
                     if (playResolved(link, resolved, startPosition, attemptDeadline)) {
                         android.util.Log.i("YY-SPEED", "慢速补试成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
                         return
@@ -1428,6 +1428,26 @@ class PlaybackCoordinator private constructor(private val context: Context) {
          * 捕获 295s（校验用它冤枉剔除 313s 流），校准 317s 落地后 313 vs 317 仅差 4s 应一次通过。
          */
         internal fun pickCheckBaseline(captured: Long?, live: Long?): Long? = live ?: captured
+
+        /**
+         * 起播流时长 vs 查找表基准的 ±5s 秒级校验（纯函数，真机 2026-11-20 实锤配套）：
+         * 九张机 205s vs 244s（差 39s）→ true 剔除（正确）；大鱼 313s vs 317s（差 4s）→
+         * false 放行（旧版被过期基准 295s 冤枉成 true → 整轮重试）。基准 ≤30s 或流 ≤1s
+         * （未就绪/未知）不判。
+         */
+        internal fun durationOffWithin(streamDurMs: Long, baselineMs: Long): Boolean {
+            if (baselineMs <= 30_000L || streamDurMs <= 1_000L) return false
+            val dev = if (streamDurMs > baselineMs) streamDurMs - baselineMs else baselineMs - streamDurMs
+            return dev > 5_000L
+        }
+
+        /**
+         * 慢轮可播链的起播窗口（纯函数，真机 2026-11-20 实锤配套）：慢轮检测 2.9-4.2s
+         * 常吃光全局 4.5s 预算，可播链若沿用全局 deadline 会瞬间失败——"全部候选失败"
+         * → 2s 抖动重试整轮重来 → 二次剔除 → autoSkip（九张机真机实锤）。已证可播的链
+         * 按本尝试时刻重新起算完整起播窗（与抖动重试同额度）。
+         */
+        internal fun slowAttemptDeadlineAt(nowMs: Long): Long = nowMs + AWAIT_START_TIMEOUT_MS
 
         /**
          * 时长校验剔除过的链不再进候选（纯函数； kw 205s 剪辑版元数据谎报，

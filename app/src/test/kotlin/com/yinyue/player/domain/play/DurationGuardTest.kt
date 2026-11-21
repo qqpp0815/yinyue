@@ -1,56 +1,158 @@
 package com.yinyue.player.domain.play
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Test
 
 /**
- * 真机 2026-11-20 实锤两缺陷的纯函数回归：
- * ① 起播时长校验基准过期——九张机命中 244s 校验却用 220s；大鱼命中 317s 校验用 295s，
- *   313s 流本应一次通过（差 4s）却被冤枉剔除 → 整轮重试。校验时刻现读会话表（live）优先。
- * ② 时长剔除的链不记仇——kw 205s 剪辑版元数据谎报骗过候选窗口，每次竞速都赢，
- *   每次起播白放 1.5-2s 再被踢 = 用户实测"链接跳几次、时长变几次"。
+ * 真机 2026-11-20 log 实锤三根因的针对性回归（用例数字全部来自真机原始日志）：
+ *
+ * 根因①（慢轮可播链从不被播放）：慢轮检测 2.9-4.2s 吃光 4.5s 全局预算，检出的
+ *   3-6 条可播链拿着已耗尽的 deadline 进 playResolved 瞬间失败 → "全部候选失败"
+ *   → 2s 抖动重试整轮重来 → 二次剔除 → YY-SKIP 九张机。
+ *   钉死：slowAttemptDeadlineAt 与全局 deadline 解耦（预算纪律管"多久找到可播"，
+ *   不拦"可播了却没播"）。调用点接线由工作流冒烟第 12 项（H·时长剔除无缝 failover）
+ *   设备端复验。
+ *
+ * 根因②（时长校验基准过期）：九张机命中 244s 校验却用 220s；大鱼 313s 流被过期
+ *   295s 基准冤枉剔除（校准 317s 后 313 vs 317 仅差 4s 应一次通过）→ 整轮重试。
+ *   钉死：pickCheckBaseline live 优先 + durationOffWithin ±5s 语义 + 校准晚到后
+ *   instantBaseline 现读即得新值（校验时刻现读的调用点由工作流冒烟第 13 项 I 复验）。
+ *
+ * 根因③（剔除的链不记仇）：kw 对九张机稳定返回 205s 剪辑版，元数据谎报骗过候选
+ *   窗口，每次竞速都赢 → 每次起播白放 1.5-2s 错版本再被踢 = "链接跳几次、时长变几次"。
+ *   钉死：pruneDurationRejected 过滤语义；调用点接线由工作流冒烟第 12 项复验。
  */
 class DurationGuardTest {
 
+    // ---------- 根因②：校验基准 ----------
+
     @Test
-    fun `校准晚到的 live 基准优先于捕获快照`() {
+    fun `根因② 校准晚到的 live 基准优先于捕获快照`() {
         // 大鱼真机案例：捕获 295s（过期），校准 317s 已落会话表
         val picked = PlaybackCoordinator.pickCheckBaseline(captured = 295_000L, live = 317_000L)
         assertEquals(317_000L, picked)
     }
 
     @Test
-    fun `live 为空时回退捕获快照`() {
+    fun `根因② live 为空时回退捕获快照`() {
         assertEquals(220_000L, PlaybackCoordinator.pickCheckBaseline(captured = 220_000L, live = null))
     }
 
     @Test
-    fun `两者皆空则跳过校验`() {
+    fun `根因② 两者皆空则跳过校验`() {
         assertNull(PlaybackCoordinator.pickCheckBaseline(captured = null, live = null))
     }
 
     @Test
-    fun `live 与 captured 相同也稳定返回`() {
-        assertEquals(244_000L, PlaybackCoordinator.pickCheckBaseline(captured = 244_000L, live = 244_000L))
+    fun `根因② 大鱼 313s vs 校准 317s 差 4s 必须放行（旧版过期 295s 基准冤枉剔除）`() {
+        val live = PlaybackCoordinator.pickCheckBaseline(captured = 295_000L, live = 317_000L)!!
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 313_000L, baselineMs = live))
     }
 
     @Test
-    fun `时长剔除的链不再进候选`() {
+    fun `根因② 九张机 205s vs 查找表 244s 差 39s 必须剔除`() {
+        assertTrue(PlaybackCoordinator.durationOffWithin(streamDurMs = 205_000L, baselineMs = 244_000L))
+    }
+
+    @Test
+    fun `根因② 山水之间 229s vs 276s 差 46s 必须剔除`() {
+        assertTrue(PlaybackCoordinator.durationOffWithin(streamDurMs = 229_000L, baselineMs = 276_000L))
+    }
+
+    @Test
+    fun `根因② ±5s 边界：5s 内放行 超过 5s 剔除`() {
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 245_000L, baselineMs = 244_000L)) // 差 1s
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 249_000L, baselineMs = 244_000L)) // 差 5s（含）
+        assertTrue(PlaybackCoordinator.durationOffWithin(streamDurMs = 249_001L, baselineMs = 244_000L)) // 差 5.001s
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 239_000L, baselineMs = 244_000L)) // 反向差 5s
+        assertTrue(PlaybackCoordinator.durationOffWithin(streamDurMs = 238_999L, baselineMs = 244_000L)) // 反向差 5.001s
+    }
+
+    @Test
+    fun `根因② 守卫：基准≤30s 或流≤1s 不判（避免污染基准误杀）`() {
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 205_000L, baselineMs = 30_000L))
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 1_000L, baselineMs = 244_000L))
+        assertFalse(PlaybackCoordinator.durationOffWithin(streamDurMs = 0L, baselineMs = 244_000L))
+    }
+
+    @Test
+    fun `根因② 校准晚到后校验时刻现读即得新值（会话表回填即时生效）`() {
+        // playInternal 开头：表空 → instantBaseline 只能拿实体聚合值（九张机真机 220s）
+        assertNull(
+            StandardDurationResolver.instantBaseline("根因②测试曲", "叶炫清", 220_000L)?.takeIf { it != 220_000L },
+        )
+        assertEquals(220_000L, StandardDurationResolver.instantBaseline("根因②测试曲", "叶炫清", 220_000L))
+        // 后台校准回填 244s（calibrateInBackground 命中写会话表）
+        StandardDurationResolver.table[StandardDurationResolver.keyOf("根因②测试曲", "叶炫清")] = 244_000L
+        seededKeys += StandardDurationResolver.keyOf("根因②测试曲", "叶炫清")
+        // 校验时刻现读：拿到校准值 244s，而不是 playInternal 开头捕获的 220s
+        assertEquals(244_000L, StandardDurationResolver.instantBaseline("根因②测试曲", "叶炫清", 220_000L))
+        // 配合 pickCheckBaseline：live(244) 优先于 captured(220)
+        assertEquals(
+            244_000L,
+            PlaybackCoordinator.pickCheckBaseline(captured = 220_000L, live = 244_000L),
+        )
+    }
+
+    // ---------- 根因①：慢轮可播链的起播窗口 ----------
+
+    @Test
+    fun `根因① 可播链起播窗口从本尝试时刻起算 与全局 deadline 解耦`() {
+        val now = 1_000_000L
+        val exhaustedDeadline = now - 4_500L // 全局预算早已耗尽（真机慢轮检测 2.9-4.2s 后的现场）
+        val attemptDeadline = PlaybackCoordinator.slowAttemptDeadlineAt(now)
+        assertEquals(now + 2_500L, attemptDeadline)
+        assertTrue("可播链必须拿到完整起播窗，不得沿用已耗尽的全局 deadline", attemptDeadline > exhaustedDeadline)
+    }
+
+    @Test
+    fun `根因① 起播窗额度与抖动重试同量级（2_5s）`() {
+        val now = 2_000_000L
+        assertEquals(2_500L, PlaybackCoordinator.slowAttemptDeadlineAt(now) - now)
+        assertEquals(2_500L, PlaybackCoordinator.AWAIT_START_TIMEOUT_MS)
+    }
+
+    // ---------- 根因③：剔除的链不记仇 ----------
+
+    @Test
+    fun `根因③ 时长剔除的链不再进候选`() {
         val cands = listOf(101L, 102L, 103L, 104L)
         val pruned = PlaybackCoordinator.pruneDurationRejected(cands, setOf(102L)) { it.toLong() }
         assertEquals(listOf(101L, 103L, 104L), pruned)
     }
 
     @Test
-    fun `剔除集为空时不做任何过滤`() {
+    fun `根因③ 剔除集为空时不做任何过滤`() {
         val cands = listOf(1L, 2L, 3L)
         assertEquals(cands, PlaybackCoordinator.pruneDurationRejected(cands, emptySet()) { it.toLong() })
     }
 
     @Test
-    fun `全部被剔除则候选清空（宁缺毋滥走慢轮与兜底）`() {
+    fun `根因③ 全部被剔除则候选清空（宁缺毋滥走慢轮与兜底）`() {
         val pruned = PlaybackCoordinator.pruneDurationRejected(listOf(7L, 8L), setOf(7L, 8L)) { it.toLong() }
         assertEquals(emptyList<Long>(), pruned)
+    }
+
+    @Test
+    fun `根因③ 真机场景 kw 205s 剔除后 同一链不允许第二次竞速再赢`() {
+        // 第一次起播：race winner kw(205s) 被剔除 → 记仇
+        val rejected = mutableSetOf(129L) // 九张机的 kw 链 id（真机 musicId=129 场景）
+        // 第二次起播（抖动重试/再次点歌）：候选构建时该链被 prune
+        val secondAttempt = PlaybackCoordinator.pruneDurationRejected(listOf(129L, 130L, 131L), rejected) { it.toLong() }
+        assertEquals(listOf(130L, 131L), secondAttempt)
+    }
+
+    // ---------- 会话表清理 ----------
+
+    private val seededKeys = mutableListOf<String>()
+
+    @After
+    fun cleanup() {
+        seededKeys.forEach { StandardDurationResolver.table.remove(it) }
+        seededKeys.clear()
     }
 }
