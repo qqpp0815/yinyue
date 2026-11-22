@@ -329,6 +329,103 @@ class DurationGuardTest {
         )
     }
 
+    // ---------- RC1：快竞冠军的起播窗（第 1 轮冒烟 J 复现实锤，2026-11-22） ----------
+    // 复现现场：冷启动点山水之间 → 候选准备 2700ms + 竞速 1233ms → 全局预算仅剩 567ms
+    // < MIN_BOOT_AWAIT_MS(800ms) → 冠军（已解析+探测通过）走 awaitStartWithin 被
+    // budgetWithin 判 null → **零起播窗瞬间判死**，无任何等待日志；同轮 kw 源在断点
+    // 重竞速给足窗口后 2662ms 正常起播——不是源坏，是没给机会。亚军/慢轮可播链/
+    // 引擎重试早已本地窗（slowAttemptDeadlineAt），冠军是最后一个沿用全局 deadline 的
+    // 起播点。
+
+    @Test
+    fun `RC1 全局预算被耗尽时冠军保底拿完整本地起播窗（旧版零窗口瞬杀）`() {
+        val now = 3_000_000L
+        val exhaustedGlobal = now + 567L // 剩余 567ms 的全局 deadline（复现现场实测值）
+        val deadline = PlaybackCoordinator.winnerStartDeadline(exhaustedGlobal, now)
+        assertEquals(now + 2_500L, deadline)
+        assertTrue("冠军起播窗必须 ≥ 完整本地窗，不得沿用剩余 567ms 的全局 deadline", deadline > exhaustedGlobal)
+    }
+
+    @Test
+    fun `RC1 全局预算充裕时冠军窗口与旧版一致（全局 deadline 优先，宽限不丢）`() {
+        val now = 3_000_000L
+        val global = now + 4_000L // 剩余 4s：旧版窗口 = min(2500, 4000) = 2500，宽限 max 1.5s 仍在
+        assertEquals(global, PlaybackCoordinator.winnerStartDeadline(global, now))
+    }
+
+    @Test
+    fun `RC1 全局略多于本地窗时取全局（慢连接宽限语义保留）`() {
+        val now = 3_000_000L
+        val global = now + 3_000L // 剩余 3s：窗口 2.5s 后还有 500ms 宽限余量（旧版口径）
+        assertEquals(global, PlaybackCoordinator.winnerStartDeadline(global, now))
+    }
+
+    // ---------- RC3：预算饥饿慢轮 + 兜底门禁解锁（第 1 轮冒烟 J 实锤，2026-11-22） ----------
+    // 本轮冒烟 4×『兜底门禁：仅跑0轮慢轮』+ 3×『慢轮跳过：全局预算仅剩-4832/-1999ms』，
+    // 慢轮全程 0 次运行：竞速/起播窗吃光预算 → 慢轮跳过 → slowRoundsRun=0 < 2 → 门禁
+    // 拦住 B站兜底 → 全部候选失败 → autoSkip。修复：预算饥饿且有过真实脚本尝试时给一次
+    // 本地预算慢轮；其后仍失败则门禁放行兜底（有得听就行），不再死锁成跳歌。
+
+    @Test
+    fun `RC3 预算饥饿且第0轮且有过脚本尝试 → 放行一次饥饿慢轮`() {
+        assertTrue(PlaybackCoordinator.starvationSlowRoundAllowed(round = 0, attemptedAnyScript = true))
+    }
+
+    @Test
+    fun `RC3 零尝试不放行（零尝试场景由零尝试救场闸门负责，不重叠）`() {
+        assertFalse(PlaybackCoordinator.starvationSlowRoundAllowed(round = 0, attemptedAnyScript = false))
+    }
+
+    @Test
+    fun `RC3 第2轮及以后维持预算原判（救场只补一次）`() {
+        assertFalse(PlaybackCoordinator.starvationSlowRoundAllowed(round = 1, attemptedAnyScript = true))
+        assertFalse(PlaybackCoordinator.starvationSlowRoundAllowed(round = 2, attemptedAnyScript = true))
+    }
+
+    @Test
+    fun `RC3 饥饿救场慢轮的本地预算量级（2s，并行探测足够一轮）`() {
+        assertEquals(2_000L, PlaybackCoordinator.STARVATION_SLOW_BUDGET_MS)
+    }
+
+    @Test
+    fun `RC3 饥饿但已真实尝试 → 门禁放行兜底（旧口径死锁成 autoSkip）`() {
+        // 实锤现场：tried 非空（冠军+亚军起播失败）、slowRoundsRun=1（饥饿救场轮）、预算负值
+        assertTrue(
+            PlaybackCoordinator.fallbackGateDecision(
+                autoSwitch = true, hasScript = true, noCandidatesLeft = false,
+                slowRoundsRun = 1, starvedButAttempted = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `RC3 无饥饿轮时门禁口径不变（防兜底先于脚本机会的 F 根因保护不松动）`() {
+        // 原有四条口径 + 新参数默认 false 时行为逐位一致
+        assertFalse(
+            PlaybackCoordinator.fallbackGateDecision(
+                autoSwitch = true, hasScript = true, noCandidatesLeft = false,
+                slowRoundsRun = 0, starvedButAttempted = false,
+            ),
+        )
+        assertFalse(
+            PlaybackCoordinator.fallbackGateDecision(
+                autoSwitch = true, hasScript = true, noCandidatesLeft = false,
+                slowRoundsRun = 1, starvedButAttempted = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `RC3 连切砍慢轮路径不经饥饿轮（slowRoundsRun=0 且无饥饿 → 门禁不放行，快速失败语义不变）`() {
+        // 连切模式：skipSlowRoundForRapid 直接跳过慢轮块，starvationRoundRan 恒 false
+        assertFalse(
+            PlaybackCoordinator.fallbackGateDecision(
+                autoSwitch = true, hasScript = true, noCandidatesLeft = false,
+                slowRoundsRun = 0, starvedButAttempted = false,
+            ),
+        )
+    }
+
     // ---------- 会话表清理 ----------
 
     private val seededKeys = mutableListOf<String>()

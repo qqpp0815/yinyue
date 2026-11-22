@@ -1114,7 +1114,15 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         if (winner != null) {
             tried.add(winner.link.id)
             _nowPlaying.value = _nowPlaying.value.copy(switching = true)
-            if (playResolved(winner.link, winner.resolved, startPosition, deadlineAt)) return
+            // RC1 根因修复（2026-11-22 冒烟 J/复现实锤）：冷启动候选准备 2700ms + 竞速
+            // 1233ms 后全局预算仅剩 567ms < MIN_BOOT_AWAIT_MS(800ms)，已解析已探测的冠军
+            // 走 awaitStartWithin → budgetWithin 返回 null → **零起播窗瞬间判死**（同轮
+            // kw 源在断点重竞速给足窗口后 2662ms 正常起播——不是源坏，是没给机会）。
+            // v0.13.80① 只给慢轮可播链解耦了全局 deadline，亚军/引擎重试/慢轮均是本地窗
+            // （slowAttemptDeadlineAt），冠军是最后一个沿用全局 deadline 的起播点——
+            // 预算纪律管"多久找到可播"，不拦"可播了却没播"。max 保底本地窗：全局预算
+            // 充裕时行为与旧版完全一致（窗口仍取 min(2500, 剩余)，宽限照旧）。
+            if (playResolved(winner.link, winner.resolved, startPosition, winnerStartDeadline(deadlineAt, System.currentTimeMillis()))) return
             // 快速连切竞态：本链已被更新的起播请求取代 → 整链静默退出（新链负责播放）
             if (supersededByNewerRequest(lastStartEpoch)) {
                 android.util.Log.i("YY-SPEED", "本链已被新请求取代，退出（竞速失败分支）")
@@ -1145,6 +1153,12 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         // 五平台同灭时第 1 轮往往是"探测窗口刚好撞上网络抖动"，第 2/3 轮给它们自证机会，
         // 避免预算一紧张就绕过音源1直接跳 B站兜底。
         var slowRoundsRun = 0
+        // RC3 根因修复（2026-11-22 冒烟 J 实锤）：竞速/起播窗吃光全局预算 ≠ 慢轮该饿死。
+        // 有过真实脚本尝试（tried 非空）时预算饥饿跳过慢轮 → slowRoundsRun=0 < 2 → 兜底
+        // 门禁死锁 → "全部候选失败" → autoSkip（本轮冒烟 4×『仅跑0轮慢轮』+ 3×『慢轮跳过：
+        // 全局预算仅剩-4832/-1999ms』，慢轮全程 0 次运行）。预算饥饿且还有未试候选时给
+        // 一次本地预算慢轮（tried 为空的零尝试场景由下方零尝试救场闸门负责，不重叠）。
+        var starvationRoundRan = false
         if (autoSwitch) {
             // 连切模式：跳过慢轮（竞速失败就进兜底，本地缓存音轨秒起——慢轮的 5s+ 不可接受）。
             // 例外（根因⑤ 2026-11-21 真机实锤）：本次起播发生过时长校验剔除 = "元数据说谎、
@@ -1160,13 +1174,23 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             var remaining = remoteCands.filter { it.id !in tried }
             var round = 0
             while (remaining.isNotEmpty() && round < 3) {
-                val slowBudget = budgetWithin(deadlineAt, SLOW_RESOLVE_BUDGET_MS, MIN_SLOW_BUDGET_MS)
+                var slowBudget = budgetWithin(deadlineAt, SLOW_RESOLVE_BUDGET_MS, MIN_SLOW_BUDGET_MS)
                 if (slowBudget == null) {
-                    android.util.Log.i(
-                        "YY-SPEED",
-                        "慢轮跳过：全局预算仅剩 ${remainingBootMs(deadlineAt)}ms（已试 ${tried.size} 条）",
-                    )
-                    break
+                    if (starvationSlowRoundAllowed(round, tried.isNotEmpty())) {
+                        slowBudget = STARVATION_SLOW_BUDGET_MS
+                        starvationRoundRan = true
+                        android.util.Log.i(
+                            "YY-SPEED",
+                            "慢轮预算饥饿救场：全局仅剩 ${remainingBootMs(deadlineAt)}ms → " +
+                                "本地预算 ${STARVATION_SLOW_BUDGET_MS}ms 跑 1 轮（已试 ${tried.size} 条，剩 ${remaining.size} 条未试）",
+                        )
+                    } else {
+                        android.util.Log.i(
+                            "YY-SPEED",
+                            "慢轮跳过：全局预算仅剩 ${remainingBootMs(deadlineAt)}ms（已试 ${tried.size} 条）",
+                        )
+                        break
+                    }
                 }
                 round++
                 val raceT1 = System.currentTimeMillis()
@@ -1265,7 +1289,16 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 SourceHealth.clearLock(context, attempt.link.id)
             }
         }
-        val canFallback = fallbackGateDecision(autoSwitch, hasScript, tried.isEmpty(), slowRoundsRun)
+        // RC3 兜底门禁解锁（2026-11-22 冒烟 J 实锤）：慢轮因预算饥饿被跳过但脚本源已被
+        // 真实竞速尝试过（tried 非空）且饥饿慢轮给过一次机会仍失败 → 允许 B站兜底。
+        // 旧口径死锁：门禁要求 slowRoundsRun≥2，慢轮要求剩余预算，两者在"尝试失败吃光
+        // 预算"时互相锁死 → 既无慢轮也无兜底 → 只剩 autoSkip（4×『仅跑0轮慢轮』即此）。
+        // 门禁的初衷是拦"兜底先于脚本机会"（F 根因）——饥饿救场慢轮跑过 = 脚本机会已给足，
+        // 放行兜底不违背初衷；连切砍慢轮路径不经此（slowRoundsRun 仍为 0 且无饥饿轮）。
+        val canFallback = fallbackGateDecision(
+            autoSwitch, hasScript, tried.isEmpty(), slowRoundsRun,
+            starvedButAttempted = starvationRoundRan && tried.isNotEmpty(),
+        )
         if (canFallback) {
             if (runCatching { playMvAudioFallback(music, startPosition) }.getOrDefault(false)) {
                 autoSkipFailCount = 0
@@ -1672,6 +1705,29 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         internal fun slowAttemptDeadlineAt(nowMs: Long): Long = nowMs + AWAIT_START_TIMEOUT_MS
 
         /**
+         * 快竞冠军的起播窗口（纯函数，RC1 配套 2026-11-22 冒烟复现实锤）：冠军已解析+探测
+         * 通过 = "可播"，起播窗取 max(全局 deadline, 本地窗)——全局预算充裕时行为与旧版
+         * 完全一致（deadline 不变、宽限照旧）；预算被候选准备/竞速耗尽（剩余 < 800ms 即
+         * awaitStartWithin 瞬杀）时保底给完整本地窗，"可播了却没播"不因预算饥饿复现。
+         * 复现现场：候选准备 2700ms + 竞速 1233ms → 剩余 567ms < 800ms → 旧版零窗口瞬杀，
+         * 同源 kw 在断点重竞速给足窗口后 2662ms 正常起播。
+         */
+        internal fun winnerStartDeadline(globalDeadlineAt: Long, nowMs: Long): Long =
+            maxOf(globalDeadlineAt, slowAttemptDeadlineAt(nowMs))
+
+        /**
+         * 预算饥饿慢轮是否放行（纯函数，RC3 配套 2026-11-22 冒烟 J 实锤）：只在「第 1 轮
+         * 之前（round==0）」且「脚本源已被真实竞速尝试过（tried 非空）」时给一次本地预算
+         * 慢轮——tried 为空的零尝试场景由 zeroAttemptNeedsRescue 负责（不重叠）；连切砍
+         * 慢轮路径根本进不了慢轮循环；第 2/3 轮的预算跳过维持原判（救场只补一次）。
+         */
+        internal fun starvationSlowRoundAllowed(round: Int, attemptedAnyScript: Boolean): Boolean =
+            round == 0 && attemptedAnyScript
+
+        /** 预算饥饿慢轮的本地预算：探测本身并行，2s 足够一轮全量 resolve+probe */
+        const val STARVATION_SLOW_BUDGET_MS = 2_000L
+
+        /**
          * 时长校验剔除过的链不再进候选（纯函数； kw 205s 剪辑版元数据谎报，
          * 不剔除则每次竞速都赢、每次都白放几秒再被踢，即用户实测"链接跳几次"）。
          */
@@ -1865,9 +1921,18 @@ class PlaybackCoordinator private constructor(private val context: Context) {
          * 兜底门禁判定（纯函数）：什么时候允许进 B站音轨兜底——
          * 关闭自动切源 / 无脚本（音源1 无从解析）/ 候选一条不剩（不用等满 2 轮慢轮）/ 慢轮已跑满。
          * v0.13.52 起候选为空也放行：避免弱网下慢轮吃光预算、起播等待不足 800ms 被判失败而跳歌。
+         * [starvedButAttempted]（RC3 配套 2026-11-22 冒烟 J 实锤）：慢轮因全局预算饥饿只跑过
+         * 一次救场轮（本地预算）且脚本源已被真实竞速尝试——脚本机会已给足，继续拦兜底只会
+         * 锁死成 autoSkip（4×『仅跑0轮慢轮』→『全部候选失败』→跳歌即此死锁），放行兜底。
          */
-        fun fallbackGateDecision(autoSwitch: Boolean, hasScript: Boolean, noCandidatesLeft: Boolean, slowRoundsRun: Int): Boolean =
-            !autoSwitch || !hasScript || noCandidatesLeft || slowRoundsRun >= MIN_FALLBACK_ROUNDS
+        fun fallbackGateDecision(
+            autoSwitch: Boolean,
+            hasScript: Boolean,
+            noCandidatesLeft: Boolean,
+            slowRoundsRun: Int,
+            starvedButAttempted: Boolean = false,
+        ): Boolean =
+            !autoSwitch || !hasScript || noCandidatesLeft || slowRoundsRun >= MIN_FALLBACK_ROUNDS || starvedButAttempted
 
         /** 瞬时抖动重试判定（纯函数）：自动切源且有脚本、非连切模式时，每曲一次的抖动重试才放行 */
         fun jitterRetryDecision(retryUsed: Boolean, autoSwitch: Boolean, hasScript: Boolean, rapidSwitching: Boolean): Boolean =

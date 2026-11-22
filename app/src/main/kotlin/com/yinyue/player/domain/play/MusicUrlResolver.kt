@@ -208,50 +208,38 @@ class MusicUrlResolver private constructor(private val context: Context) {
         val batch = links.take(batchSize)
         val raceId = raceCounter.incrementAndGet()
         val raceStartedAt = System.currentTimeMillis()
-        val ranked = ArrayList<Pair<AudioLink, Resolved>>(maxResults)
-        withTimeoutOrNull(budgetMs) {
-            coroutineScope {
-                val alive = Channel<Pair<AudioLink, Resolved>>(Channel.UNLIMITED)
-                val pendingCount = AtomicInteger(batch.size)
-                val finishOne = {
-                    if (pendingCount.decrementAndGet() <= 0) {
-                        runCatching { alive.close() }
-                    }
+        // RC2 根因修复（2026-11-22 冒烟 J 实锤）：旧实现 withTimeoutOrNull{coroutineScope{…}}
+        // 超时后必须等卡死在不可取消阻塞调用里的子任务完成，竞速墙钟 9346ms ≫ 1600ms
+        // 预算 → 全局预算被吃光 → 慢轮跳过 → 兜底门禁死锁 → 跳歌。改用预算硬闸收集器：
+        // 子任务独立 scope，收集端只在预算内收取，退出异步取消子任务（不 join）。
+        val ranked = RaceCollector.collectRace<Pair<AudioLink, Resolved>>(
+            budgetMs = budgetMs,
+            maxResults = maxResults,
+            postFirstGraceMs = postWinnerGraceMs,
+        ) { workerScope, sink ->
+            val pendingCount = AtomicInteger(batch.size)
+            val finishOne = {
+                if (pendingCount.decrementAndGet() <= 0) {
+                    runCatching { sink.close() }
                 }
-                batch.forEach { link ->
-                    launch {
-                        val resolved = runCatching { resolve(link, music) }.getOrNull()
-                        if (resolved == null) {
-                            finishOne()
-                            return@launch
-                        }
-                        val probeStartedAt = System.currentTimeMillis()
-                        val ok = probeAlive(resolved.url)
-                        val probeCost = System.currentTimeMillis() - probeStartedAt
-                        if (ok || probeCost >= PROBE_WAIT_MS) {
-                            alive.trySend(link to resolved)
-                        } else if (hasFreshLock(link)) {
-                            runCatching { SourceHealth.clearLock(context, link.id) }
-                        }
+            }
+            batch.forEach { link ->
+                workerScope.launch {
+                    val resolved = runCatching { resolve(link, music) }.getOrNull()
+                    if (resolved == null) {
                         finishOne()
+                        return@launch
                     }
-                }
-                var firstAt = -1L
-                while (ranked.size < maxResults) {
-                    val item = if (firstAt < 0L) {
-                        // 冠军：无宽限上限（外层 withTimeoutOrNull 兜底预算）
-                        alive.receiveCatching().getOrNull()
-                    } else {
-                        // 亚军：冠军落地后只等 [postWinnerGraceMs]，等不到就带着已到手的名次收场
-                        val grace = postWinnerGraceMs - (System.currentTimeMillis() - firstAt)
-                        if (grace <= 0) break
-                        withTimeoutOrNull(grace) { alive.receiveCatching().getOrNull() } ?: break
+                    val probeStartedAt = System.currentTimeMillis()
+                    val ok = probeAlive(resolved.url)
+                    val probeCost = System.currentTimeMillis() - probeStartedAt
+                    if (ok || probeCost >= PROBE_WAIT_MS) {
+                        sink.emit(link to resolved)
+                    } else if (hasFreshLock(link)) {
+                        runCatching { SourceHealth.clearLock(context, link.id) }
                     }
-                    if (item == null) break // 通道关闭（全部候选已出结论）
-                    if (firstAt < 0L) firstAt = System.currentTimeMillis()
-                    ranked.add(item)
+                    finishOne()
                 }
-                coroutineContext.cancelChildren()
             }
         }
         Log.i(
@@ -270,32 +258,43 @@ class MusicUrlResolver private constructor(private val context: Context) {
         if (links.isEmpty()) return SlowRace(emptyList(), emptySet())
         val raceId = raceCounter.incrementAndGet()
         val raceStartedAt = System.currentTimeMillis()
-        val winners = java.util.Collections.synchronizedList(ArrayList<Pair<AudioLink, Resolved>>())
         val finished = java.util.Collections.newSetFromMap(ConcurrentHashMap<Long, Boolean>())
-        withTimeoutOrNull(budgetMs) {
-            coroutineScope {
-                links.map { link ->
-                    async {
-                        try {
-                            val resolved = runCatching { resolve(link, music) }.getOrNull() ?: return@async
-                            val probeStartedAt = System.currentTimeMillis()
-                            val ok = probeAlive(resolved.url)
-                            val probeCost = System.currentTimeMillis() - probeStartedAt
-                            // 探测超时不算失效（弱网/首包慢）：交给上层起播阶段验证，避免可播源被误丢
-                            if (ok || probeCost >= PROBE_WAIT_MS) {
-                                winners.add(link to resolved)
-                            } else if (hasFreshLock(link)) {
-                                runCatching { SourceHealth.clearLock(context, link.id) }
-                            }
-                        } finally {
-                            finished.add(link.id)
+        // RC2 同口径（2026-11-22）：慢轮检测同样不得被卡死子任务拖过预算——旧实现
+        // awaitAll + coroutineScope 在超时后仍等子任务完成，"慢轮检测 2.9-4.2s 吃光预算"
+        // 的过量部分即卡死尾巴。预算硬闸：到期返回已检出的可播链，未出结论的链不在
+        // finished 里 → 上层下一轮慢轮自然重试。
+        val winners = RaceCollector.collectRace<Pair<AudioLink, Resolved>>(
+            budgetMs = budgetMs,
+            maxResults = Int.MAX_VALUE,
+        ) { workerScope, sink ->
+            val pendingCount = AtomicInteger(links.size)
+            val finishOne = {
+                if (pendingCount.decrementAndGet() <= 0) {
+                    runCatching { sink.close() }
+                }
+            }
+            links.forEach { link ->
+                workerScope.launch {
+                    try {
+                        val resolved = runCatching { resolve(link, music) }.getOrNull() ?: return@launch
+                        val probeStartedAt = System.currentTimeMillis()
+                        val ok = probeAlive(resolved.url)
+                        val probeCost = System.currentTimeMillis() - probeStartedAt
+                        // 探测超时不算失效（弱网/首包慢）：交给上层起播阶段验证，避免可播源被误丢
+                        if (ok || probeCost >= PROBE_WAIT_MS) {
+                            sink.emit(link to resolved)
+                        } else if (hasFreshLock(link)) {
+                            runCatching { SourceHealth.clearLock(context, link.id) }
                         }
+                    } finally {
+                        finished.add(link.id)
+                        finishOne()
                     }
-                }.awaitAll()
+                }
             }
         }
         Log.i("YY-PROBE", "slowrace#$raceId winners=${winners.size}/${links.size}")
-        return SlowRace(winners.toList(), finished)
+        return SlowRace(winners, finished)
     }
 
     suspend fun prewarm(link: AudioLink, music: MusicEntity?) {
