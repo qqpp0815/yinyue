@@ -1157,6 +1157,15 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 val runner = pickNextRunnerUp(ranked, tried, platformRejectsFor(musicId)) ?: break
                 tried.add(runner.link.id)
                 _nowPlaying.value = _nowPlaying.value.copy(switching = true)
+                // 第 2 轮冒烟疑点4/5 处置（2026-11-22）：接播序列（剔除后第几条、平台、
+                // 是否降级）此前只能靠推断——冒烟判据"剔除后接播不得连续 2 条同平台"
+                // 需要逐条平台归属才能判定。只加观测字段，不改挑选逻辑（pickNextRunnerUp
+                // 语义由 DurationGuardTest 钉死，勿动）。
+                android.util.Log.i(
+                    "YY-SPEED",
+                    "亚军接播#${tried.size} @${runner.link.platform} " +
+                        "已剔平台=${platformRejectsFor(musicId)} url=${runner.resolved.url.take(72)}",
+                )
                 if (playResolved(runner.link, runner.resolved, startPosition, slowAttemptDeadlineAt(System.currentTimeMillis()))) {
                     android.util.Log.i("YY-SPEED", "竞速亚军接播成功，总耗时 ${System.currentTimeMillis() - bootT0}ms")
                     return

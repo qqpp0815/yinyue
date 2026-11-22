@@ -33,7 +33,11 @@ object PlaybackStartWaiter {
         android.util.Log.i(
             "YY-SPEED",
             "起播等待超时：epoch=${state.epoch}/$epoch playing=${state.isPlaying} buffering=${state.buffering} " +
-                "buffered=${state.bufferedPositionMs} dur=${state.durationMs} pos=${PlayerController.position.value}",
+                "buffered=${state.bufferedPositionMs} dur=${state.durationMs} pos=${PlayerController.position.value} " +
+                // 第 2 轮冒烟疑点3/5 处置（2026-11-22）：旧超时日志无 URL/平台归属，
+                // "0字节卡死 3 连" 无法判定是否同平台整池坏（根因⑩判定材料缺失）。
+                // 只加观测字段，不改任何判定逻辑。
+                "url=${state.currentUrl?.takeLast(72) ?: "-"}",
         )
         return state.epoch == epoch && (
             state.isPlaying || PlayerController.position.value > 0 || state.bufferedPositionMs > 0
