@@ -274,6 +274,17 @@ class DurationGuardTest {
     }
 
     @Test
+    fun `剩余恰好 MIN_BOOT_AWAIT_MS(800ms) 边界：引擎满载不救场（够再起播一次）`() {
+        // 800ms 是"值得再起播一次"的保底：恰好达到时不触发预算型救场，避免与正常
+        // 竞速尾窗重叠双跑；799ms（上一例）才走救场
+        assertFalse(
+            PlaybackCoordinator.zeroAttemptNeedsRescue(
+                triedEmpty = true, hasScript = true, loaded = 12, total = 12, remainingMs = 800L,
+            ),
+        )
+    }
+
+    @Test
     fun `已尝试过脚本或无脚本 → 不救场（不掩盖真实失败与未导入终态）`() {
         // 已尝试：竞速/慢轮失败是真实证据，兜底门禁按原口径判
         assertFalse(

@@ -676,9 +676,10 @@ class SearchDispatcher private constructor(private val context: Context) {
          * **只补缺失，不覆写**。entity.durationMs 是"标准时长查找表"的持久化本体——
          * 官方精确命中由 StandardDurationResolver.lookup 每次播放写回校准；搜索组是
          * 单次聚合低可信值（九张机 244s 被覆写成组内 90s、晚风 264s→222s 的污染源）。
-         * 实体已有值时一律 false（无论组值差多少）；实体缺值且组值非空才补。
+         * 实体已有正值时一律 false（无论组值差多少）；实体缺值（null 或 ≤0 的无效值）
+         * 且组值非空才补。
          */
         internal fun shouldFillDurationFromGroup(entityDurationMs: Long?, groupDuration: Long?): Boolean =
-            groupDuration != null && entityDurationMs == null
+            groupDuration != null && (entityDurationMs == null || entityDurationMs <= 0L)
     }
 }

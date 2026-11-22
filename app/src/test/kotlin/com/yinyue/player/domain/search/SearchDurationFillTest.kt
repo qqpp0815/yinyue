@@ -54,4 +54,10 @@ class SearchDurationFillTest {
             SearchDispatcher.shouldFillDurationFromGroup(entityDurationMs = 244_000L, groupDuration = null),
         )
     }
+
+    @Test
+    fun `无效零值视为缺失 允许补（0 是平台返回的无时长而非真实时长）`() {
+        assertTrue(SearchDispatcher.shouldFillDurationFromGroup(entityDurationMs = 0L, groupDuration = 244_000L))
+        assertTrue(SearchDispatcher.shouldFillDurationFromGroup(entityDurationMs = -1L, groupDuration = 244_000L))
+    }
 }

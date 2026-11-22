@@ -120,4 +120,17 @@ class SourceBatchSelectTest {
         val selected = SourceBatchProber.selectForImport(healthy, existingNames = emptySet(), maxImports = 60)
         assertEquals(2, selected.size)
     }
+
+    @Test
+    fun `check0 弹窗口径复算 70 可用 10 不同名 → 选择恰 10 条（导入数=落库行数）`() {
+        // probe#1 现场：70 只可用中 5 个仓库互相搬运同名源，实际只有 10 个不同名——
+        // 旧规则逐条导入=56 次"导入"只落库 10 行；新规则塌缩后选择恰等于不同名数，
+        // 弹窗『导入 N』与 run-as sqlite count(user_script) 恒等。
+        val healthy = (1..70).map { i ->
+            cand("repo${(i - 1) % 7 + 1}/s${(i - 1) / 7 + 1}.js", "源${(i - 1) / 7 + 1}", (i % 5) + 1, 100L + i)
+        }
+        val selected = SourceBatchProber.selectForImport(healthy, existingNames = emptySet(), maxImports = 60)
+        assertEquals("70 条可用塌缩后必须恰 10 个不同名（=落库行数，不再出现 56 vs 10）", 10, selected.size)
+        assertEquals(10, selected.map { it.headerName }.distinct().size)
+    }
 }
