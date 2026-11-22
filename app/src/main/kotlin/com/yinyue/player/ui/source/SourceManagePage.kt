@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -58,6 +59,8 @@ fun SourceManagePage(onBack: () -> Unit) {
     val scripts by vm.scripts.collectAsState(initial = emptyList())
     val state by vm.state.collectAsState()
     val batchProgress by vm.batchProbeProgress.collectAsState()
+    val usableItems by vm.usableProbeItems.collectAsState()
+    val selectedUrls by vm.selectedUrls.collectAsState()
     val healthProgress by vm.healthProgress.collectAsState()
     var showOnlineImport by remember { mutableStateOf(false) }
     var onlineUrl by remember { mutableStateOf("") }
@@ -205,7 +208,6 @@ fun SourceManagePage(onBack: () -> Unit) {
             if (batchProgress.phase in setOf(
                     SourceProbePhase.FETCHING,
                     SourceProbePhase.PROBING,
-                    SourceProbePhase.IMPORTING,
                 )
             ) {
                 Card(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
@@ -214,13 +216,12 @@ fun SourceManagePage(onBack: () -> Unit) {
                             when (batchProgress.phase) {
                                 SourceProbePhase.FETCHING -> "正在抓取候选源…"
                                 SourceProbePhase.PROBING -> "并行探测 ${batchProgress.done}/${batchProgress.total}：${batchProgress.current}"
-                                SourceProbePhase.IMPORTING -> "导入健康源 ${batchProgress.done}/${batchProgress.total}"
                                 else -> ""
                             },
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Text(
-                            "可用 ${batchProgress.healthy} · 已导入 ${batchProgress.imported}",
+                            "可用 ${batchProgress.healthy} · 死链跳过 ${batchProgress.skippedDead} · 指纹未变 ${batchProgress.skippedUnchanged}",
                             style = MaterialTheme.typography.labelSmall,
                         )
                         LinearProgressIndicator(
@@ -230,6 +231,53 @@ fun SourceManagePage(onBack: () -> Unit) {
                             },
                             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         )
+                    }
+                }
+            }
+            if (batchProgress.phase == SourceProbePhase.DONE && usableItems.isNotEmpty()) {
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            batchProgress.current,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TextButton(onClick = vm::selectAllUsable) { Text("全选") }
+                            TextButton(onClick = vm::clearSelection) { Text("清空") }
+                            Button(
+                                onClick = vm::importSelectedSources,
+                                enabled = selectedUrls.isNotEmpty(),
+                            ) { Text("导入所选(${selectedUrls.size})") }
+                        }
+                        // 勾选列表：高度受限内滚动（可用源可达 60+）
+                        LazyColumn(modifier = Modifier.fillMaxWidth().height(300.dp).padding(top = 4.dp)) {
+                            items(usableItems, key = { it.url }) { item ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                ) {
+                                    androidx.compose.material3.Checkbox(
+                                        checked = item.url in selectedUrls,
+                                        onCheckedChange = { vm.toggleSelect(item.url) },
+                                    )
+                                    Column(modifier = Modifier.padding(start = 4.dp)) {
+                                        Text(
+                                            item.headerName ?: item.fileName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        Text(
+                                            "平台 ${item.platformCount} · ${item.minResponseMs}ms",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

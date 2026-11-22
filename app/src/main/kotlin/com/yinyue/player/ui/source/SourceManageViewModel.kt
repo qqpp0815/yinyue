@@ -56,6 +56,29 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 探测完成后的可用源列表（导入由用户勾选，2026-11-22 用户设计） */
+    private val _usableProbeItems = MutableStateFlow<List<com.yinyue.player.script.ProbeUsableItem>>(emptyList())
+    val usableProbeItems: StateFlow<List<com.yinyue.player.script.ProbeUsableItem>> = _usableProbeItems
+
+    private val _selectedUrls = MutableStateFlow<Set<String>>(emptySet())
+    val selectedUrls: StateFlow<Set<String>> = _selectedUrls
+
+    fun toggleSelect(url: String) {
+        _selectedUrls.value = if (url in _selectedUrls.value) {
+            _selectedUrls.value - url
+        } else {
+            _selectedUrls.value + url
+        }
+    }
+
+    fun selectAllUsable() {
+        _selectedUrls.value = _usableProbeItems.value.map { it.url }.toSet()
+    }
+
+    fun clearSelection() {
+        _selectedUrls.value = emptySet()
+    }
+
     fun startBatchProbe() {
         if (batchProbeProgress.value.phase !in setOf(
                 SourceProbePhase.IDLE,
@@ -65,15 +88,36 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
         ) {
             return
         }
+        _usableProbeItems.value = emptyList()
+        _selectedUrls.value = emptySet()
         viewModelScope.launch {
-            val result = SourceBatchProber.probeAndImport(getApplication())
+            val result = SourceBatchProber.probeCollect(getApplication())
+            _usableProbeItems.value = result.usable
+            _selectedUrls.value = result.usable.map { it.url }.toSet() // 默认全选，用户可取消
             _state.value = _state.value.copy(
-                message = "候选 ${result.candidates}，可用 ${result.healthy}，导入 ${result.imported}，失败 ${result.failed}",
+                message = "候选 ${result.candidates}，可用 ${result.healthy}，死链跳过 ${result.skippedDead}，" +
+                    "指纹未变 ${result.skippedUnchanged}，用时 ${result.seconds}s——请勾选导入",
                 batchFailureSummary = if (result.healthy == 0 && result.candidates > 0) {
                     "全部候选未通过：${SourceBatchProber.progressState.value.failureSummary}"
                 } else {
                     null
                 },
+            )
+        }
+    }
+
+    /** 导入用户勾选的源（同名=同源更新，原地替换） */
+    fun importSelectedSources() {
+        val items = _usableProbeItems.value.filter { it.url in _selectedUrls.value }
+        if (items.isEmpty()) {
+            _state.value = _state.value.copy(message = "请先勾选要导入的源")
+            return
+        }
+        viewModelScope.launch {
+            _state.value = _state.value.copy(message = "导入中…（${items.size} 个）")
+            val r = SourceBatchProber.importSelected(getApplication(), items)
+            _state.value = _state.value.copy(
+                message = "已导入 ${r.imported}（同名更新 ${r.sameNameUpdated}），失败 ${r.failed}",
             )
         }
     }

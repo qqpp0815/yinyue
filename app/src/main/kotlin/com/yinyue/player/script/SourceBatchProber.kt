@@ -2,6 +2,8 @@ package com.yinyue.player.script
 
 import android.content.Context
 import android.util.Log
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import com.yinyue.player.data.source.SourceRegistry
 import com.yinyue.player.domain.play.MusicUrlResolver
 import com.yinyue.script.LxScriptHeaderParser
@@ -19,6 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -27,27 +30,43 @@ data class SourceProbeProgress(
     val done: Int = 0,
     val total: Int = 0,
     val current: String = "",
-    val imported: Int = 0,
     val healthy: Int = 0,
+    val skippedDead: Int = 0,
+    val skippedUnchanged: Int = 0,
     val failureSummary: String = "",
 )
 
-enum class SourceProbePhase { IDLE, FETCHING, PROBING, IMPORTING, DONE, FAILED }
+enum class SourceProbePhase { IDLE, FETCHING, PROBING, DONE, FAILED }
 
 data class SourceProbeResult(
     val candidates: Int,
     val healthy: Int,
-    val imported: Int,
     val failed: Int,
+    val skippedDead: Int,
+    val skippedUnchanged: Int,
+)
+
+/**
+ * 探测完成后的可用源条目：导入完全由用户勾选（2026-11-22 用户设计），不再自动全量导入。
+ */
+data class ProbeUsableItem(
+    val url: String,
+    val fileName: String,
+    val headerName: String?,
+    val sha: String,
+    val platformCount: Int,
+    val minResponseMs: Long,
+    /** 新鲜探测的候选带全文；指纹未变的缓存候选导入时按 sha 读盘/下载 */
+    val scriptText: String?,
 )
 
 object SourceBatchProber {
     private const val MAX_CANDIDATES = 300
-    // 60（2026-11-22）：可用 66 只导入 30 是用户指出的缺陷——硬上限把 36 条已探活的源
-    // 白白丢弃。60 + 同名跳过（净新增口径）+ 池上限 80，平衡源覆盖与引擎加载风暴
-    private const val MAX_IMPORTS = 60
-    private const val PROBE_CONCURRENCY = 4
+    private const val PROBE_CONCURRENCY = 8
     private const val ENGINE_TIMEOUT_MS = 8_000L
+    // 探测期引擎初始化单独收紧到 6s（死源大头是 engine init timeout；6s 内起不来的源
+    // 播放期也一样慢，探测期直接判死不影响结论）
+    private const val ENGINE_INIT_TIMEOUT_MS = 6_000L
 
     private val repositories = listOf(
         "Lingeng27/lx-music-1010-source" to "main",
@@ -66,186 +85,320 @@ object SourceBatchProber {
         .build()
 
     private val semaphore = Semaphore(PROBE_CONCURRENCY)
+    private val gson = Gson()
+
+    /** 下载过的脚本按内容 sha 落盘：指纹未变的可用源导入时零下载 */
+    private fun scriptStoreFile(context: Context, sha: String): File =
+        File(File(context.filesDir, "probe_scripts").apply { mkdirs() }, "$sha.js")
+
+    private fun saveScriptBySha(context: Context, sha: String, text: String) {
+        runCatching { scriptStoreFile(context, sha).writeText(text) }
+    }
+
+    private fun loadScriptBySha(context: Context, sha: String): String? =
+        runCatching { scriptStoreFile(context, sha).takeIf { it.exists() }?.readText() }.getOrNull()
+
+    // ---------- 探测结果缓存（sha 指纹：内容没变 = 结论没变，直接跳过） ----------
+
+    private data class ProbeCacheEntry(
+        val sha: String,
+        val alive: Boolean,
+        val headerName: String? = null,
+        val platformCount: Int = 0,
+        val minMs: Long = 0L,
+        val ts: Long = 0L,
+    )
+
+    private fun cacheFile(context: Context): File = File(context.filesDir, "probe_cache.json")
+
+    private fun loadCache(context: Context): MutableMap<String, ProbeCacheEntry> {
+        val type = object : TypeToken<MutableMap<String, ProbeCacheEntry>>() {}.type
+        return runCatching {
+            gson.fromJson<MutableMap<String, ProbeCacheEntry>>(cacheFile(context).readText(), type)
+        }.getOrNull() ?: mutableMapOf()
+    }
+
+    private fun saveCache(context: Context, cache: Map<String, ProbeCacheEntry>) {
+        runCatching { cacheFile(context).writeText(gson.toJson(cache)) }
+    }
+
+    /** 缓存裁决（纯函数，测试钉住）：指纹一致复用结论，指纹变化（源更新）才重新探测 */
+    internal enum class CacheDecision { REUSE_ALIVE, SKIP_DEAD, REPROBE }
+
+    internal fun cacheDecision(cachedSha: String?, cachedAlive: Boolean, treeSha: String): CacheDecision =
+        when {
+            cachedSha.isNullOrEmpty() || cachedSha != treeSha -> CacheDecision.REPROBE
+            cachedAlive -> CacheDecision.REUSE_ALIVE
+            else -> CacheDecision.SKIP_DEAD
+        }
+
+    // ---------- 历史自动导入口径（已被用户勾选制替代；保留 + 测试钉住，防止口径回退时无据可查） ----------
 
     /**
-     * 导入选择（纯函数，2026-11-22 用户指出"可用 66 只导入 30"缺陷配套）：
-     * ① 同名候选跳过——同名在 importScriptForProbe 是原地覆盖不新增，不跳过则探测
-     * 结果"导入 30"全为同名头部替换，源池零增长（5 个候选仓库互相搬运同名源）；
-     * ② **批内同名塌缩**（第 3 轮冒烟实锤 v0.13.83 同类复发）：仅对探测前 existingNames
-     *    去重不够——healthy 内部 5 个仓库互相搬运的同名源彼此原地替换，循环里每条都
-     *    被计成 imported（弹窗"导入 56"实为 10 个不同名落库行）。排序后 distinctBy
-     *    名键，每个名字只留排序最优的一条，imported 计数=真实落库行数；
-     * ③ 排序：平台覆盖数降序 → 最快响应时间升序；④ [maxImports] 截断。
+     * 自动导入选择（历史口径）：同名跳过（含**批内塌缩**——5 个候选仓库互相搬运同名源，
+     * 排序后批内同名只留排序最优一条，否则"导入 N"与落库行数不等，check0 实锤 70 可用
+     * 实仅 10 不同名）+ 平台覆盖降序 + 响应升序 + 上限截断。
+     * 现行导入为用户勾选制（importSelected），此函数仅作口径留档与测试承载。
      */
     internal fun selectForImport(
         healthy: List<CandidateScript>,
         existingNames: Set<String>,
         maxImports: Int,
-    ): List<CandidateScript> =
-        healthy
-            .filter { candidate ->
-                val n = candidate.headerName?.trim()?.lowercase()
-                n.isNullOrEmpty() || n !in existingNames
-            }
+    ): List<CandidateScript> {
+        val seen = existingNames.toMutableSet()
+        return healthy
             .sortedWith(
                 compareByDescending<CandidateScript> { it.platforms.size }
                     .thenBy { it.platforms.minOf { probe -> probe.responseTimeMs } },
             )
-            // 名键：归一头名；头名缺失的候选按 url 区分（不同内容不得互相塌缩）
-            .distinctBy { it.headerName?.trim()?.lowercase()?.takeIf { n -> n.isNotEmpty() } ?: it.url }
+            .filter { candidate ->
+                val n = candidate.headerName?.trim()?.lowercase()
+                when {
+                    n == null -> true // 无头名按 URL 口径，不塌缩
+                    n in seen -> false // 批内/存量同名塌缩：只留排序最优的一条
+                    else -> {
+                        seen.add(n)
+                        true
+                    }
+                }
+            }
             .take(maxImports)
+    }
 
-    suspend fun probeAndImport(context: Context): SourceProbeResult = withContext(Dispatchers.IO) {
+    /** 自动导入的流式判定（历史口径，同上保留） */
+    internal fun shouldStreamImport(
+        headerName: String?,
+        importedNames: Set<String>,
+        imported: Int,
+        maxImports: Int,
+    ): Boolean =
+        imported < maxImports && (headerName == null || headerName.trim().lowercase() !in importedNames)
+
+    // ---------- 探测主流程（只探测+缓存；导入完全由用户勾选） ----------
+
+    data class SourceProbeCollectResult(
+        val candidates: Int,
+        val healthy: Int,
+        val failed: Int,
+        val skippedDead: Int,
+        val skippedUnchanged: Int,
+        val usable: List<ProbeUsableItem>,
+        val seconds: Long,
+    )
+
+    suspend fun probeCollect(context: Context): SourceProbeCollectResult = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val manager = ScriptManager.get(appContext)
         val existing = manager.allScriptsOnce()
         val importedUrls = existing.mapNotNull { it.sourceUrl }.toHashSet()
-        val existingNames = existing.map { it.name.trim().lowercase() }.toHashSet()
 
         progress.value = SourceProbeProgress(phase = SourceProbePhase.FETCHING)
-        val candidates = try {
-            loadCandidates()
+        val tree = try {
+            loadTree()
         } catch (e: Exception) {
             progress.value = SourceProbeProgress(
                 phase = SourceProbePhase.FAILED,
                 current = e.message ?: "候选源拉取失败",
             )
-            return@withContext SourceProbeResult(0, 0, 0, 0)
+            return@withContext SourceProbeCollectResult(0, 0, 0, 0, 0, emptyList(), 0)
         }
 
-        Log.w("SourceBatch", "probe start candidates=${candidates.size}")
-        val unique = candidates
+        val cache = loadCache(appContext)
+        // 已导入的源不再重探（更新走"检查更新"路径）；指纹未变的死链/活源由缓存裁决
+        val unique = tree
+            .map { (repo, branch, path, sha) ->
+                CandidateScript(
+                    name = path.substringAfterLast('/'),
+                    url = "https://raw.githubusercontent.com/$repo/$branch/${path.urlEncodedPath()}",
+                    sha = sha,
+                )
+            }
             .filter { it.url !in importedUrls }
             .distinctBy { it.url }
             .take(MAX_CANDIDATES)
-        progress.value = progress.value.copy(total = unique.size)
+        progress.value = progress.value.copy(phase = SourceProbePhase.PROBING, done = 0, total = unique.size)
 
         val platformInfos = loadPlatformInfos()
-        Log.w("SourceBatch", "platform metadata=${platformInfos.map { it.platform }}")
         if (platformInfos.isEmpty()) {
             progress.value = SourceProbeProgress(
                 phase = SourceProbePhase.FAILED,
                 current = "元数据搜索失败，无法验证脚本",
             )
-            return@withContext SourceProbeResult(unique.size, 0, 0, 0)
+            return@withContext SourceProbeCollectResult(unique.size, 0, 0, 0, 0, emptyList(), 0)
         }
 
-        val healthy = ArrayList<CandidateScript>()
+        val usable = java.util.Collections.synchronizedList(ArrayList<ProbeUsableItem>())
         val probed = AtomicInteger()
         var failures = 0
+        var skippedDead = 0
+        var skippedUnchanged = 0
         val failureReasons = java.util.Collections.synchronizedMap(HashMap<String, Int>())
+        val probeT0 = System.currentTimeMillis()
+
         coroutineScope {
             unique.map { candidate ->
                 async {
                     semaphore.withPermit {
-                        val passed = runCatching {
-                            probeScript(candidate, platformInfos, failureReasons)
-                        }.onFailure {
-                            Log.w("SourceBatch", "probe failed ${candidate.name}: ${it.message}")
-                            failureReasons.merge(
-                                (it.message ?: it.javaClass.simpleName).take(100),
-                                1,
-                                Int::plus,
-                            )
-                        }.getOrDefault(ProbeOutcome("", emptyList()))
-                        synchronized(healthy) {
-                            if (passed.platforms.isEmpty()) {
-                                failures++
-                            } else {
-                                healthy += candidate.copy(
-                                    headerName = passed.headerName,
-                                    scriptText = passed.scriptText,
-                                    platforms = passed.platforms,
-                                )
+                        val cached = cache[candidate.url]
+                        when (cacheDecision(cached?.sha, cached?.alive ?: false, candidate.sha)) {
+                            CacheDecision.REUSE_ALIVE -> {
+                                skippedUnchanged++
+                                synchronized(usable) {
+                                    usable += ProbeUsableItem(
+                                        url = candidate.url,
+                                        fileName = candidate.name,
+                                        headerName = cached?.headerName,
+                                        sha = candidate.sha,
+                                        platformCount = cached?.platformCount ?: 0,
+                                        minResponseMs = cached?.minMs ?: 0L,
+                                        scriptText = loadScriptBySha(appContext, candidate.sha),
+                                    )
+                                }
+                            }
+                            CacheDecision.SKIP_DEAD -> skippedDead++
+                            CacheDecision.REPROBE -> {
+                                val passed = runCatching {
+                                    probeScript(candidate, platformInfos, failureReasons, appContext)
+                                }.onFailure {
+                                    Log.w("SourceBatch", "probe failed ${candidate.name}: ${it.message}")
+                                    failureReasons.merge(
+                                        (it.message ?: it.javaClass.simpleName).take(100),
+                                        1,
+                                        Int::plus,
+                                    )
+                                }.getOrNull()
+                                if (passed == null || passed.platforms.isEmpty()) {
+                                    skippedDead++
+                                    if (passed != null && candidate.sha.isNotBlank()) {
+                                        cache[candidate.url] = ProbeCacheEntry(
+                                            sha = candidate.sha, alive = false, ts = System.currentTimeMillis(),
+                                        )
+                                    }
+                                } else {
+                                    usable += ProbeUsableItem(
+                                        url = candidate.url,
+                                        fileName = candidate.name,
+                                        headerName = passed.headerName,
+                                        sha = candidate.sha,
+                                        platformCount = passed.platforms.size,
+                                        minResponseMs = passed.platforms.minOf { it.responseTimeMs },
+                                        scriptText = passed.scriptText,
+                                    )
+                                    cache[candidate.url] = ProbeCacheEntry(
+                                        sha = candidate.sha,
+                                        alive = true,
+                                        headerName = passed.headerName,
+                                        platformCount = passed.platforms.size,
+                                        minMs = passed.platforms.minOf { it.responseTimeMs },
+                                        ts = System.currentTimeMillis(),
+                                    )
+                                }
                             }
                         }
                         progress.value = progress.value.copy(
-                            phase = SourceProbePhase.PROBING,
                             done = probed.incrementAndGet(),
-                            total = unique.size,
                             current = candidate.name,
-                            healthy = healthy.size,
+                            healthy = usable.size,
+                            skippedDead = skippedDead,
+                            skippedUnchanged = skippedUnchanged,
                         )
                     }
                 }
             }.awaitAll()
         }
 
-        val ranked = selectForImport(healthy, existingNames, MAX_IMPORTS)
-            .mapIndexed { index, item -> item to index }
-        progress.value = progress.value.copy(
-            phase = SourceProbePhase.IMPORTING,
-            done = 0,
-            total = ranked.size,
+        saveCache(appContext, cache)
+        val seconds = (System.currentTimeMillis() - probeT0) / 1000
+        val sorted = usable.sortedWith(
+            compareByDescending<ProbeUsableItem> { it.platformCount }
+                .thenBy { it.minResponseMs },
         )
-
-        var imported = 0
-        var sameNameSkipped = 0
-        // 批内已导入名（第 3 轮冒烟实锤配套）：selectForImport 已按名塌缩，此处兜底
-        // 探测竞态下的同名漂移——同一名字第二次导入=原地替换不新增，绝不再计入 imported
-        val batchImportedNames = HashSet<String>()
-        for ((item, rank) in ranked) {
-            val headerNameLower = item.headerName?.trim()?.lowercase()
-            if (headerNameLower != null && (headerNameLower in existingNames || headerNameLower in batchImportedNames)) {
-                sameNameSkipped++
-                continue
-            }
-            val entity = runCatching {
-                manager.importScriptForProbe(item.scriptText, item.url, rank)
-            }.getOrNull()
-            if (entity != null) {
-                imported++
-                headerNameLower?.let { batchImportedNames.add(it) }
-                progress.value = progress.value.copy(
-                    done = imported,
-                    total = ranked.size,
-                    imported = imported,
-                    current = entity.name,
-                )
-            }
-        }
-
-        val result = SourceProbeResult(unique.size, healthy.size, imported, failures)
         progress.value = SourceProbeProgress(
             phase = SourceProbePhase.DONE,
-            done = ranked.size,
-            total = ranked.size,
-            current = "可用 ${healthy.size}，导入 $imported" +
-                (if (sameNameSkipped > 0) "，同名跳过 $sameNameSkipped" else ""),
-            imported = imported,
-            healthy = healthy.size,
+            done = unique.size,
+            total = unique.size,
+            current = "可用 ${usable.size}，死链跳过 $skippedDead，指纹未变 $skippedUnchanged，用时 ${seconds}s——请勾选要导入的源",
+            healthy = usable.size,
+            skippedDead = skippedDead,
+            skippedUnchanged = skippedUnchanged,
             failureSummary = failureReasons.entries
                 .sortedByDescending { it.value }
                 .take(8)
                 .joinToString("；") { "${it.key}×${it.value}" },
         )
-        result
+        SourceProbeCollectResult(
+            candidates = unique.size,
+            healthy = usable.size,
+            failed = failures,
+            skippedDead = skippedDead,
+            skippedUnchanged = skippedUnchanged,
+            usable = sorted,
+            seconds = seconds,
+        )
     }
 
-    private suspend fun loadCandidates(): List<CandidateScript> = coroutineScope {
+    // ---------- 导入所选（用户勾选制，2026-11-22 用户设计） ----------
+
+    data class ImportSelectedResult(
+        val imported: Int,
+        val sameNameUpdated: Int,
+        val failed: Int,
+    )
+
+    /**
+     * 导入用户勾选的源。同名 = 用户明确选择的同源更新 → 原地替换；
+     * 指纹未变的缓存候选按 sha 读盘（零下载），盘上没有才按 url 下载。
+     */
+    suspend fun importSelected(
+        context: Context,
+        items: List<ProbeUsableItem>,
+    ): ImportSelectedResult = withContext(Dispatchers.IO) {
+        val manager = ScriptManager.get(context)
+        var imported = 0
+        var sameNameUpdated = 0
+        var failed = 0
+        val existingNames = manager.allScriptsOnce().map { it.name.trim().lowercase() }.toHashSet()
+        for (item in items) {
+            val text = item.scriptText
+                ?: loadScriptBySha(context, item.sha)
+                ?: downloadScript(item.url)
+            if (text == null) {
+                failed++
+                continue
+            }
+            saveScriptBySha(context, item.sha, text)
+            val entity = runCatching {
+                manager.importScriptForProbe(text, item.url, imported)
+            }.getOrNull()
+            if (entity == null) {
+                failed++
+                continue
+            }
+            val norm = entity.name.trim().lowercase()
+            if (norm in existingNames) sameNameUpdated++ else existingNames += norm
+            imported++
+        }
+        ImportSelectedResult(imported, sameNameUpdated, failed)
+    }
+
+    // ---------- 探测/下载实现 ----------
+
+    /** GitHub tree 的 (repo, branch, path, sha)：sha 是内容指纹，未变 = 结论复用 */
+    private data class TreeEntry(val repo: String, val branch: String, val path: String, val sha: String)
+
+    private suspend fun loadTree(): List<TreeEntry> = coroutineScope {
         repositories.map { (repo, branch) ->
             async {
-                runCatching { treePaths(repo, branch) }.getOrElse { emptyList() }
-                    .map { path ->
-                        CandidateScript(
-                            name = path.substringAfterLast('/'),
-                            url = "https://raw.githubusercontent.com/$repo/$branch/${path.urlEncodedPath()}",
-                        )
-                    }
+                runCatching { treeEntries(repo, branch) }.getOrElse { emptyList() }
+                    .map { (path, sha) -> TreeEntry(repo, branch, path, sha) }
             }
         }.awaitAll().flatten()
-            .asSequence()
-            .filter { it.name.endsWith(".js", ignoreCase = true) }
-            .groupBy { it.name }
-            .flatMap { (_, candidates) ->
-                candidates.sortedByDescending { it.name }.take(2)
-            }
-            .toList()
-            .shuffled()
-            .take(MAX_CANDIDATES)
+            .filter { (_, _, path, _) -> path.endsWith(".js", ignoreCase = true) }
+            .groupBy { it.path }
+            .flatMap { (_, entries) -> entries.sortedByDescending { it.path }.take(2) }
     }
 
-    private suspend fun treePaths(repo: String, branch: String): List<String> {
+    private suspend fun treeEntries(repo: String, branch: String): List<Pair<String, String>> {
         val request = Request.Builder()
             .url("https://api.github.com/repos/$repo/git/trees/$branch?recursive=1")
             .header("Accept", "application/vnd.github+json")
@@ -253,8 +406,9 @@ object SourceBatchProber {
         http.newCall(request).execute().use { response ->
             check(response.isSuccessful) { "GitHub ${response.code}" }
             val body = response.body?.string().orEmpty()
-            val regex = Regex("\"path\"\\s*:\\s*\"([^\"]+\\.js)\"")
-            return regex.findAll(body).map { it.groupValues[1] }.toList()
+            // GitHub tree JSON 每个对象内 path 在前 sha 在后：抓 (path, sha) 对
+            val regex = Regex("\"path\"\\s*:\\s*\"([^\"]+\\.js)\"[^}]*?\"sha\"\\s*:\\s*\"([0-9a-f]{7,40})\"")
+            return regex.findAll(body).map { it.groupValues[1] to it.groupValues[2] }.toList()
         }
     }
 
@@ -274,6 +428,7 @@ object SourceBatchProber {
         candidate: CandidateScript,
         infos: List<PlatformInfo>,
         failureReasons: MutableMap<String, Int>,
+        appContext: Context,
     ): ProbeOutcome {
         val text = downloadScript(candidate.url)
         if (text == null) {
@@ -281,18 +436,19 @@ object SourceBatchProber {
             return ProbeOutcome("", emptyList())
         }
         Log.i("SourceBatch", "candidate loaded ${candidate.name}")
+        if (candidate.sha.isNotBlank()) saveScriptBySha(appContext, candidate.sha, text)
         val headerName = runCatching { LxScriptHeaderParser.parse(text).name }.getOrNull()
         val engine = LxScriptEngine(
             allowedHosts = emptySet(),
             defaultRequestTimeoutMs = ENGINE_TIMEOUT_MS,
-            initTimeoutMs = ENGINE_TIMEOUT_MS,
+            initTimeoutMs = ENGINE_INIT_TIMEOUT_MS,
         )
         return try {
-            val payload = withTimeoutOrNull(ENGINE_TIMEOUT_MS) {
+            val payload = withTimeoutOrNull(ENGINE_INIT_TIMEOUT_MS) {
                 engine.load(text, LxCurrentScriptInfo(env = "mobile"))
             } ?: run {
                 failureReasons.merge("engine init timeout", 1, Int::plus)
-                return ProbeOutcome(text, emptyList())
+                return ProbeOutcome(text, emptyList(), headerName)
             }
             Log.i("SourceBatch", "engine inited ${candidate.name}: ${payload.sources.keys}")
             val supported = infos.filter { payload.sources.containsKey(it.platform) }
@@ -335,38 +491,36 @@ object SourceBatchProber {
         }
     }
 
-    private fun downloadScript(url: String): String? {
+    private suspend fun downloadScript(url: String): String? = coroutineScope {
         val candidates = mutableListOf(url)
         if (url.startsWith("https://raw.githubusercontent.com/")) {
             val path = url.removePrefix("https://raw.githubusercontent.com/")
             candidates += "https://gh-proxy.com/https://raw.githubusercontent.com/$path"
             candidates += "https://ghproxy.net/https://raw.githubusercontent.com/$path"
         }
-        for (candidate in candidates) {
-            val request = try {
-                Request.Builder().url(candidate).build()
-            } catch (_: Exception) {
-                continue
-            }
-            val text = runCatching {
-                http.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@runCatching null
-                    response.body?.string()?.takeIf { bodyText ->
-                        bodyText.isNotBlank() && runCatching {
-                            LxScriptHeaderParser.parse(bodyText)
-                        }.isSuccess
+        // 三镜像并行：取最先成功的非空结果，慢镜像随作用域结束自动取消
+        candidates.map { u ->
+            async {
+                runCatching {
+                    val request = Request.Builder().url(u).build()
+                    http.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) return@async null
+                        response.body?.string()?.takeIf { bodyText ->
+                            bodyText.isNotBlank() && runCatching {
+                                LxScriptHeaderParser.parse(bodyText)
+                            }.isSuccess
+                        }
                     }
-                }
-            }.getOrNull()
-            if (text != null) return text
-        }
-        return null
+                }.getOrNull()
+            }
+        }.awaitAll().filterNotNull().firstOrNull()
     }
 }
 
 internal data class CandidateScript(
     val name: String,
     val url: String,
+    val sha: String = "",
     val headerName: String? = null,
     val scriptText: String = "",
     val platforms: List<PlatformProbe> = emptyList(),

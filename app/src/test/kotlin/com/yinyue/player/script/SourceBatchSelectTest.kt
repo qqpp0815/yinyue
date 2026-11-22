@@ -1,6 +1,7 @@
 package com.yinyue.player.script
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -74,6 +75,49 @@ class SourceBatchSelectTest {
         assertEquals(1, selected.size)
     }
 
+    // ---------- 流式导入判定（2026-11-22 "导入要 15 分钟" 改造） ----------
+
+    @Test
+    fun `流式导入 配额未满且非同名 → 当场落库`() {
+        assertTrue(
+            SourceBatchProber.shouldStreamImport(
+                headerName = "新源C", importedNames = setOf("已导入A"), imported = 3, maxImports = 60,
+            ),
+        )
+    }
+
+    @Test
+    fun `流式导入 配额满 → 停止导入提前收工`() {
+        assertFalse(
+            SourceBatchProber.shouldStreamImport(
+                headerName = "新源C", importedNames = emptySet(), imported = 60, maxImports = 60,
+            ),
+        )
+    }
+
+    @Test
+    fun `流式导入 同名（存量或批内）→ 跳过不重复落库`() {
+        assertFalse(
+            SourceBatchProber.shouldStreamImport(
+                headerName = "已导入A", importedNames = setOf("已导入a"), imported = 3, maxImports = 60,
+            ),
+        )
+        assertFalse(
+            SourceBatchProber.shouldStreamImport(
+                headerName = "  批内B  ", importedNames = setOf("批内b"), imported = 3, maxImports = 60,
+            ),
+        )
+    }
+
+    @Test
+    fun `流式导入 headerName 缺失 → 保守放行（同名兜底由 importScriptForProbe 覆盖）`() {
+        assertTrue(
+            SourceBatchProber.shouldStreamImport(
+                headerName = null, importedNames = setOf("任意"), imported = 0, maxImports = 60,
+            ),
+        )
+    }
+
     // ---------- 批内同名塌缩（第 3 轮冒烟 check0 实锤，2026-11-22） ----------
     // probe#1 弹窗『候选 300，可用 70，导入 56』但 user_script 仅落库 10 行：
     // selectForImport 只对探测前 existingNames 去重，healthy 内部 5 个候选仓库互相搬运
@@ -132,5 +176,39 @@ class SourceBatchSelectTest {
         val selected = SourceBatchProber.selectForImport(healthy, existingNames = emptySet(), maxImports = 60)
         assertEquals("70 条可用塌缩后必须恰 10 个不同名（=落库行数，不再出现 56 vs 10）", 10, selected.size)
         assertEquals(10, selected.map { it.headerName }.distinct().size)
+    }
+}
+
+
+// ---------- sha 指纹缓存裁决（2026-11-22 用户设计：未更新直接跳过） ----------
+
+class ProbeCacheDecisionTest {
+
+    @Test
+    fun `指纹一致且上轮判活 → 复用结论零网络进可用列表`() {
+        assertEquals(
+            SourceBatchProber.CacheDecision.REUSE_ALIVE,
+            SourceBatchProber.cacheDecision(cachedSha = "abc123", cachedAlive = true, treeSha = "abc123"),
+        )
+    }
+
+    @Test
+    fun `指纹一致且上轮判死 → 直接跳过（不下载不探测）`() {
+        assertEquals(
+            SourceBatchProber.CacheDecision.SKIP_DEAD,
+            SourceBatchProber.cacheDecision(cachedSha = "abc123", cachedAlive = false, treeSha = "abc123"),
+        )
+    }
+
+    @Test
+    fun `指纹变化（源更新）或首次出现 → 重新探测`() {
+        assertEquals(
+            SourceBatchProber.CacheDecision.REPROBE,
+            SourceBatchProber.cacheDecision(cachedSha = "old", cachedAlive = true, treeSha = "new"),
+        )
+        assertEquals(
+            SourceBatchProber.CacheDecision.REPROBE,
+            SourceBatchProber.cacheDecision(cachedSha = null, cachedAlive = false, treeSha = "new"),
+        )
     }
 }
