@@ -940,7 +940,26 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             // ±5s 秒级容差覆盖平台间编码/片头差异（1-3s）；B站兜底流不走本路径（MV 音轨
             // 与原曲本就有 ±15s 内容差异，兜底"有得听就行"）。
             run {
-                val streamDur = PlayerController.state.value.durationMs
+                // 流时长未就绪有界等待（2026-11-22 用户快速切换实测：6/6 次校验被 0ms
+                // 跳过——mp3 流起播后 ~1-2s 才解析出时长，校验跑在前面 ±5s 判据全失效，
+                // 错版本（89s/205s 片段）会整曲裸奔）。基线在 v0.13.86（时长只补缺失+
+                // 官方校准唯一权威）后已可信，等待安全；超时仍 ≤1s（真无时长信息的流）
+                // 才保留跳过 + 可观测日志。
+                var streamDur = PlayerController.state.value.durationMs
+                if (durationVerifyWaitNeeded(streamDur, baselineDuration)) {
+                    val waited0 = System.currentTimeMillis()
+                    repeat(DURATION_WAIT_POLLS) {
+                        kotlinx.coroutines.delay(DURATION_WAIT_STEP_MS)
+                        streamDur = PlayerController.state.value.durationMs
+                        if (streamDur > 1_000L) return@repeat
+                    }
+                    if (streamDur > 1_000L) {
+                        android.util.Log.i(
+                            "YY-END",
+                            "流时长等待就绪：${streamDur / 1000}s（等待 ${System.currentTimeMillis() - waited0}ms）「${music.songName}」",
+                        )
+                    }
+                }
                 // 校验基准现取现用（2026-11-20 真机实锤）：playInternal 开头捕获的基准可能
                 // 早于后台校准回填——九张机捕获实体聚合 220s，校准 244s 在校验前已落会话表，
                 // 校验却用 220s；大鱼捕获 295s、校准 317s，313s 流本应一次通过（差 4s）却被
@@ -1751,6 +1770,18 @@ class PlaybackCoordinator private constructor(private val context: Context) {
 
         /** 引擎等待的有界预算（根因⑥：等引擎加载，不越过冷启动承诺太多） */
         const val ENGINE_WAIT_BOUNDED_MS = 2_500L
+
+        /**
+         * ±5s 时长校验是否需要等待流时长就绪（纯函数，2026-11-22 用户快切实测配套）：
+         * mp3 流起播后 ~1-2s 才解析出时长，校验跑在前面 6/6 被静默跳过 = 用户"时长一致"
+         * 判据失效。基线可信（>30s）且流时长未就绪（≤1s）时等待；无基线/流已就绪不等待。
+         */
+        internal fun durationVerifyWaitNeeded(streamDurMs: Long, baselineMs: Long?): Boolean =
+            baselineMs != null && baselineMs > 30_000L && streamDurMs <= 1_000L
+
+        /** 流时长等待：总预算 1.5s，150ms 步进轮询（起播后时长通常 1-2s 内就绪） */
+        const val DURATION_WAIT_POLLS = 10
+        const val DURATION_WAIT_STEP_MS = 150L
         const val AWAIT_POLL_MS = 50L
         /** 竞速预算：抢跑窗口，抢不到就让慢轮接手（压缩后慢轮有预算跑满 2-3 轮） */
         const val FAST_RACE_BUDGET_MS = 1_600L

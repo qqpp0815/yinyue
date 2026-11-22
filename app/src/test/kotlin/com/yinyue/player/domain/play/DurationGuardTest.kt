@@ -234,6 +234,29 @@ class DurationGuardTest {
         assertFalse(PlaybackCoordinator.engineNotReadyNeedsWait(triedEmpty = true, hasScript = true, loaded = 13, total = 0))
     }
 
+    // ---------- 根因⑨：±5s 校验被"流时长未就绪"静默跳过（2026-11-22 用户快切实测） ----------
+    // mp3 流起播后 ~1-2s 才解析出时长，校验跑在前面 6/6 被静默跳过 = 用户"时长一致"
+    // 判据失效，错版本（89s/205s 片段）会整曲裸奔。基线可信时等待再校验。
+
+    @Test
+    fun `根因⑨ 基线可信且流时长未就绪 → 等待后再校验`() {
+        assertTrue(PlaybackCoordinator.durationVerifyWaitNeeded(streamDurMs = 0L, baselineMs = 244_000L))
+        assertTrue(PlaybackCoordinator.durationVerifyWaitNeeded(streamDurMs = 1_000L, baselineMs = 173_000L))
+    }
+
+    @Test
+    fun `根因⑨ 流时长已就绪或无基线 → 不等待直接校验`() {
+        assertFalse(PlaybackCoordinator.durationVerifyWaitNeeded(streamDurMs = 205_000L, baselineMs = 244_000L))
+        assertFalse(PlaybackCoordinator.durationVerifyWaitNeeded(streamDurMs = 0L, baselineMs = null))
+        assertFalse(PlaybackCoordinator.durationVerifyWaitNeeded(streamDurMs = 0L, baselineMs = 30_000L))
+    }
+
+    @Test
+    fun `根因⑨ 等待预算量级（总 1500ms 步进 150ms）`() {
+        assertEquals(10, PlaybackCoordinator.DURATION_WAIT_POLLS)
+        assertEquals(150L, PlaybackCoordinator.DURATION_WAIT_STEP_MS)
+    }
+
     // ---------- 零尝试救场闸门（第 3 轮冒烟 item15 实锤，2026-11-22） ----------
     // 冷启动 6s 点歌 → 候选准备 5133ms 吃光 4.5s 全局预算 → 「竞速跳过：全局预算仅剩
     // -633ms」→ 0 次尝试 → B站兜底直链 10.3s。旧闸门 engineNotReadyNeedsWait 只判
