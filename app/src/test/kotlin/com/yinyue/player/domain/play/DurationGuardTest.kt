@@ -257,6 +257,74 @@ class DurationGuardTest {
         assertEquals(150L, PlaybackCoordinator.DURATION_WAIT_STEP_MS)
     }
 
+    // ---------- 根因⑩：同平台坏链接播连踢（真机 12:40:51 山水之间 kw 200s→229s→213s 三连踢） ----------
+
+    private fun att(id: Long, platform: String, url: String): SourceResolution.Attempt {
+        val link = com.yinyue.player.data.db.entity.AudioLink(
+            id = id,
+            musicId = 1,
+            scriptId = "s",
+            platform = platform,
+            remoteTrackId = "t$id",
+            priorityScore = 0,
+            scriptPriority = 0,
+            responseTimeMs = null,
+            originTag = -1,
+            durationMs = null,
+        )
+        return SourceResolution.Attempt(
+            link,
+            MusicUrlResolver.Resolved(
+                url = url, scriptId = "s", scriptPriority = 0, responseTimeMs = 0,
+                quality = com.yinyue.player.data.source.model.QualityType.K128,
+            ),
+        )
+    }
+
+    @Test
+    fun `根因⑩ 同平台被剔2条后 该平台候选降级到队尾`() {
+        // 真机 12:40:51 现场：champion kw(200s) + 亚军 kw(229s)/kw(213s) + wy——
+        // kw 两条被剔（计数=2）后，接播必须先试 wy 而不是第三条 kw
+        val ranked = listOf(
+            att(1L, "kw", "http://kw/200s"),
+            att(2L, "kw", "http://kw/229s"),
+            att(3L, "wy", "http://wy/276s"),
+            att(4L, "kw", "http://kw/213s"),
+        )
+        val tried = setOf(1L, 2L) // champion + 第一条亚军均已剔除
+        val rejects = mapOf("kw" to 2)
+        assertEquals(
+            "http://wy/276s",
+            PlaybackCoordinator.pickNextRunnerUp(ranked, tried, rejects)!!.resolved.url,
+        )
+    }
+
+    @Test
+    fun `根因⑩ 同平台只剔1条时 不降级（按就绪原序）`() {
+        val ranked = listOf(
+            att(1L, "kw", "a"),
+            att(2L, "kw", "b"),
+            att(3L, "wy", "c"),
+        )
+        val rejects = mapOf("kw" to 1)
+        val first = PlaybackCoordinator.pickNextRunnerUp(ranked, tried = setOf(1L), platformRejects = rejects)!!
+        assertEquals("b", first.resolved.url) // 只剔过 1 条 kw，第二条 kw 仍按原序先试
+    }
+
+    @Test
+    fun `根因⑩ 全部平台都被剔≥2 → 回退到高剔除平台（宁试可疑 不判死）`() {
+        val ranked = listOf(att(1L, "kw", "a"), att(2L, "kw", "b"))
+        val rejects = mapOf("kw" to 3)
+        val picked = PlaybackCoordinator.pickNextRunnerUp(ranked, tried = setOf(1L), platformRejects = rejects)!!
+        assertEquals("b", picked.resolved.url)
+    }
+
+    @Test
+    fun `根因⑩ 全部候选已试 → 无接播（走慢轮救场）`() {
+        val ranked = listOf(att(1L, "kw", "a"), att(2L, "kw", "b"))
+        assertNull(PlaybackCoordinator.pickNextRunnerUp(ranked, tried = setOf(1L, 2L), platformRejects = mapOf("kw" to 2)))
+    }
+
     // ---------- 零尝试救场闸门（第 3 轮冒烟 item15 实锤，2026-11-22） ----------
     // 冷启动 6s 点歌 → 候选准备 5133ms 吃光 4.5s 全局预算 → 「竞速跳过：全局预算仅剩
     // -633ms」→ 0 次尝试 → B站兜底直链 10.3s。旧闸门 engineNotReadyNeedsWait 只判

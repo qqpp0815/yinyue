@@ -155,6 +155,16 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private val durationRejectedBySong = java.util.concurrent.ConcurrentHashMap<Long, MutableSet<Long>>()
 
     /**
+     * 平台级剔除计数（按歌分组，根因⑩）：同平台被时长校验剔除 ≥2 条 = 该平台对本歌的
+     * 池大概率整池坏版本，亚军接播时该平台剩余候选降级到队尾，先试其他平台。
+     */
+    private val platformRejectsBySong =
+        java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.ConcurrentHashMap<String, Int>>()
+
+    private fun platformRejectsFor(musicId: Long): Map<String, Int> =
+        platformRejectsBySong[musicId] ?: emptyMap()
+
+    /**
      * 播放中错误断点重竞速计数（2026-11-15 真机日志）：起播成功后播到中途/尾部的错误
      * （缓存 span 被删 FILE_NOT_FOUND、CDN 断流等）旧版无任何恢复路径——播放器停在 IDLE
      * 直到用户手动点播放。监听错误流后同曲从当前位置重走解析链，上限 2 次防死循环。
@@ -982,9 +992,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                             "时长偏差 stream=${streamDur / 1000}s vs 查找表=${baseline / 1000}s" +
                                 "（差 ${dev / 1000}s）「${music.songName}」@${link.platform} 剔除候选重试",
                         )
-                        // 本歌会话内记仇：该链不再进候选（元数据谎报，竞速永远会再选它）
+                        // 本歌会话内记仇：该链不再进候选（元数据谎报，竞速永远会再选它）；
+                        // 平台级计数（根因⑩）：同平台被剔 ≥2 条 = 该平台对这歌的池大概率
+                        // 整池坏（kw 对九张机 205s 剪辑版、对山水之间 200s/229s/213s），接播
+                        // 时该平台剩余候选降级到队尾（pickNextRunnerUp）
                         durationRejectedBySong.getOrPut(musicId) { java.util.Collections.synchronizedSet(HashSet<Long>()) }
                             .add(link.id)
+                        platformRejectsBySong.getOrPut(musicId) { java.util.concurrent.ConcurrentHashMap() }
+                            .merge(link.platform, 1, Int::plus)
                         hadDurationReject = true
                         SourceHealth.clearLock(context, link.id)
                         return false
@@ -1134,7 +1149,12 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             // 亚军接播（连切×时长剔除的唯一救场）：冠军被 ±5s 时长校验剔除（kw 89s/205s
             // 片段元数据谎报）后，按就绪顺序就地试亚军——连切砍掉了慢轮，没有这条就是
             // "全部候选失败" 1 秒判死 → 兜底/autoSkip（用户实测"链接跳几次、时长变几次"）。
-            for (runner in runnerUpAttempts(ranked, tried)) {
+            // 根因⑩（2026-11-22 真机 12:40:51 实锤）：接播序列若按原序走，同平台的其余坏链
+            // 会被连续接播（kw 200s→229s→213s 三连踢，每段各白放 2-3s）——同源脚本对同
+            // 歌返回的片段池整池皆坏的概率极高。连续 2 条同平台链被剔除后，该平台剩余
+            // 候选降级到队尾（pickNextRunnerUp 纯函数 + 测试钉住）。
+            while (true) {
+                val runner = pickNextRunnerUp(ranked, tried, platformRejectsFor(musicId)) ?: break
                 tried.add(runner.link.id)
                 _nowPlaying.value = _nowPlaying.value.copy(switching = true)
                 if (playResolved(runner.link, runner.resolved, startPosition, slowAttemptDeadlineAt(System.currentTimeMillis()))) {
@@ -1743,6 +1763,23 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             tried: Set<Long>,
         ): List<SourceResolution.Attempt> =
             ranked.drop(1).filter { it.link.id !in tried }
+
+        /**
+         * 接播下一条的挑选（纯函数，根因⑩配套）：按就绪顺序取第一条“未试过 且
+         * 平台剔除次数 <2”的候选；全部候选的平台都被剔 ≥2 次时才允许回退到
+         * 高剔除平台（宁试可疑平台，不直接判死）。同平台连踢 3 段坏版本的
+         * 真机体验（kw 200s→229s→213s）即此规则消除。
+         */
+        internal fun pickNextRunnerUp(
+            ranked: List<SourceResolution.Attempt>,
+            tried: Set<Long>,
+            platformRejects: Map<String, Int>,
+        ): SourceResolution.Attempt? {
+            val ok = ranked.filter { it.link.id !in tried }
+            if (ok.isEmpty()) return null
+            ok.firstOrNull { (platformRejects[it.link.platform] ?: 0) < 2 }?.let { return it }
+            return ok.first()
+        }
 
         /**
          * 连切是否跳过慢轮（纯函数，根因⑤配套）：连切砍慢轮省时间，但本次起播发生过
