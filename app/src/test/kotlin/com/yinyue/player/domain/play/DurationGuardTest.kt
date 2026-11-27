@@ -325,6 +325,51 @@ class DurationGuardTest {
         assertNull(PlaybackCoordinator.pickNextRunnerUp(ranked, tried = setOf(1L, 2L), platformRejects = mapOf("kw" to 2)))
     }
 
+    // ---------- 根因⑪：解析坏容器计平台剔除 + 全新竞速冠军降级（真机 22547 会话实锤） ----------
+    // 山水之间：mg race#3 坏容器(UnrecognizedInputFormat 3003) → 断点重竞速 race#4 又 mg
+    // → 再坏（mg 解析最快反复夺冠）。分手快乐更糟：mg 撞满 2 次重试上限 → 17:41:10.380
+    // 「播放中断且重试已耗尽」自动下一首跳歌（8 秒空窗 + 丢歌）。修复 = 解析错误计平台
+    // 剔除（与时长剔除/起播失败同一计数器）+ 全新竞速冠军挑选让位给未剔平台。
+
+    @Test
+    fun `根因⑪ PARSING族3000-3999计入平台剔除 边界与IO族停滞族排除`() {
+        assertTrue(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(3003)) // UnrecognizedInputFormat 真机实锤
+        assertTrue(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(3000))
+        assertTrue(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(3999))
+        assertFalse(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(2999)) // IO 族上限外
+        assertFalse(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(2001)) // FILE_NOT_FOUND 缓存自愈路径
+        assertFalse(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(4000))
+        assertFalse(PlaybackCoordinator.parseErrorCountsTowardPlatformReject(5505)) // 播放停滞（15s 无推进）不算
+    }
+
+    @Test
+    fun `根因⑪ 解析坏池计数满2 冠军让位未剔平台（分手快乐复演）`() {
+        // 真机 17:41:06→10.3 复演：mg 两次解析坏容器（计数=2）后，第 3 次重竞速冠军必须
+        // 让位 wy——不再撞第三墙、不再「重试已耗尽」跳歌
+        val ranked = listOf(att(1L, "mg", "u-mg1"), att(2L, "mg", "u-mg2"), att(3L, "wy", "u-wy"))
+        assertEquals(
+            "u-wy",
+            PlaybackCoordinator.pickRaceChampion(ranked, mapOf("mg" to 2))!!.resolved.url,
+        )
+    }
+
+    @Test
+    fun `根因⑪ 剔次仅1不降级 首撞仍按就绪序（宁试可疑同⑩语义）`() {
+        val ranked = listOf(att(1L, "mg", "u-mg1"), att(2L, "wy", "u-wy"))
+        assertEquals("u-mg1", PlaybackCoordinator.pickRaceChampion(ranked, mapOf("mg" to 1))!!.resolved.url)
+        assertEquals("u-mg1", PlaybackCoordinator.pickRaceChampion(ranked, emptyMap())!!.resolved.url)
+    }
+
+    @Test
+    fun `根因⑪ 全部候选都被剔2 回退原序首条 空竞速返回null`() {
+        val ranked = listOf(att(1L, "mg", "u-mg"), att(2L, "wy", "u-wy"))
+        assertEquals(
+            "u-mg",
+            PlaybackCoordinator.pickRaceChampion(ranked, mapOf("mg" to 2, "wy" to 2))!!.resolved.url,
+        )
+        assertNull(PlaybackCoordinator.pickRaceChampion(emptyList(), mapOf("mg" to 2)))
+    }
+
     // ---------- 零尝试救场闸门（第 3 轮冒烟 item15 实锤，2026-11-22） ----------
     // 冷启动 6s 点歌 → 候选准备 5133ms 吃光 4.5s 全局预算 → 「竞速跳过：全局预算仅剩
     // -633ms」→ 0 次尝试 → B站兜底直链 10.3s。旧闸门 engineNotReadyNeedsWait 只判

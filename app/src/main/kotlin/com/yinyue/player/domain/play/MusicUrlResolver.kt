@@ -203,6 +203,17 @@ class MusicUrlResolver private constructor(private val context: Context) {
         budgetMs: Long = RESOLVE_RACE_BUDGET_MS,
         maxResults: Int = 3,
         postWinnerGraceMs: Long = 900L,
+    ): List<Pair<AudioLink, Resolved>> = kotlinx.coroutines.withContext(RaceDispatch.orchestration) {
+        resolveRankedPlayableOnRaceCtl(links, music, batchSize, budgetMs, maxResults, postWinnerGraceMs)
+    }
+
+    private suspend fun resolveRankedPlayableOnRaceCtl(
+        links: List<AudioLink>,
+        music: MusicEntity?,
+        batchSize: Int,
+        budgetMs: Long,
+        maxResults: Int,
+        postWinnerGraceMs: Long,
     ): List<Pair<AudioLink, Resolved>> {
         if (links.isEmpty() || maxResults <= 0) return emptyList()
         val batch = links.take(batchSize)
@@ -251,6 +262,14 @@ class MusicUrlResolver private constructor(private val context: Context) {
     }
 
     suspend fun resolveAllPlayable(
+        links: List<AudioLink>,
+        music: MusicEntity?,
+        budgetMs: Long,
+    ): SlowRace = kotlinx.coroutines.withContext(RaceDispatch.orchestration) {
+        resolveAllPlayableOnRaceCtl(links, music, budgetMs)
+    }
+
+    private suspend fun resolveAllPlayableOnRaceCtl(
         links: List<AudioLink>,
         music: MusicEntity?,
         budgetMs: Long,

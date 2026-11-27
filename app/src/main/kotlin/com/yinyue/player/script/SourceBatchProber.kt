@@ -100,7 +100,7 @@ object SourceBatchProber {
 
     // ---------- 探测结果缓存（sha 指纹：内容没变 = 结论没变，直接跳过） ----------
 
-    private data class ProbeCacheEntry(
+    internal data class ProbeCacheEntry(
         val sha: String,
         val alive: Boolean,
         val headerName: String? = null,
@@ -108,6 +108,52 @@ object SourceBatchProber {
         val minMs: Long = 0L,
         val ts: Long = 0L,
     )
+
+    /** 死缓存时效（P2 实锤配套，2026-11-22）：判死结论有时效——网络中断期（DNS 全断）
+     *  误杀的死链（下载失败/解析异常都可能只是网络瞬断）必须在时效后重探自愈；
+     *  alive 结论不受时效约束（sha 指纹门控：内容没变 = 结论没变，用户设计）。 */
+    internal val DEAD_CACHE_TTL_MS: Long = 7L * 24 * 60 * 60 * 1000
+
+    /** 死缓存是否仍在时效内（纯函数，测试钉住）；ts 缺失（0/负）视为过期 */
+    internal fun deadCacheFresh(cachedTs: Long, nowMs: Long): Boolean =
+        cachedTs > 0 && nowMs - cachedTs < DEAD_CACHE_TTL_MS
+
+    /** 组合裁决（纯函数，测试钉住）：sha 门控之上叠加死缓存时效 */
+    internal fun cacheDecisionWithTtl(
+        cachedSha: String?,
+        cachedAlive: Boolean,
+        cachedTs: Long,
+        treeSha: String,
+        nowMs: Long,
+    ): CacheDecision =
+        when (cacheDecision(cachedSha, cachedAlive, treeSha)) {
+            CacheDecision.SKIP_DEAD -> if (deadCacheFresh(cachedTs, nowMs)) CacheDecision.SKIP_DEAD else CacheDecision.REPROBE
+            else -> cacheDecision(cachedSha, cachedAlive, treeSha)
+        }
+
+    /**
+     * 探测结论 → 缓存条目（纯函数，P2 实锤钉住）：probeOk=false 时一律落 alive=false——
+     * R3 冒烟 236 条死链全量重探（323s，仅快 21%）的根因是异常类死链（脚本抛异常路径
+     * probeScript 返回 null）漏写缓存（旧条件 passed!=null 才写），死缓存无法累积；
+     * 下载失败/引擎超时等"passed 非空但 platforms 空"类与异常类现同等入缓存。
+     * sha 空白不写（无法指纹对账）。
+     */
+    internal fun cacheEntryAfterProbe(
+        sha: String,
+        nowMs: Long,
+        probeOk: Boolean,
+        headerName: String?,
+        platformCount: Int,
+        minMs: Long,
+    ): ProbeCacheEntry? =
+        when {
+            sha.isBlank() -> null
+            probeOk -> ProbeCacheEntry(
+                sha = sha, alive = true, headerName = headerName,
+                platformCount = platformCount, minMs = minMs, ts = nowMs,
+            )
+            else -> ProbeCacheEntry(sha = sha, alive = false, ts = nowMs)
+        }
 
     private fun cacheFile(context: Context): File = File(context.filesDir, "probe_cache.json")
 
@@ -240,7 +286,12 @@ object SourceBatchProber {
                 async {
                     semaphore.withPermit {
                         val cached = cache[candidate.url]
-                        when (cacheDecision(cached?.sha, cached?.alive ?: false, candidate.sha)) {
+                        when (
+                            cacheDecisionWithTtl(
+                                cached?.sha, cached?.alive ?: false, cached?.ts ?: 0L,
+                                candidate.sha, System.currentTimeMillis(),
+                            )
+                        ) {
                             CacheDecision.REUSE_ALIVE -> {
                                 skippedUnchanged++
                                 synchronized(usable) {
@@ -267,13 +318,21 @@ object SourceBatchProber {
                                         Int::plus,
                                     )
                                 }.getOrNull()
+                                val nowMs = System.currentTimeMillis()
                                 if (passed == null || passed.platforms.isEmpty()) {
                                     skippedDead++
-                                    if (passed != null && candidate.sha.isNotBlank()) {
-                                        cache[candidate.url] = ProbeCacheEntry(
-                                            sha = candidate.sha, alive = false, ts = System.currentTimeMillis(),
-                                        )
-                                    }
+                                    // P2 实锤修复（2026-11-22）：passed==null（脚本抛异常的死链）
+                                    // 此前漏写缓存 → 死缓存无法累积 → 236 条死链每轮全量重探
+                                    // （323s，仅快 21%，未达 ≪首轮判据）。现与"platforms 空"类
+                                    // 同等入缓存（时效由 DEAD_CACHE_TTL_MS 兜底防误杀）。
+                                    cacheEntryAfterProbe(
+                                        sha = candidate.sha,
+                                        nowMs = nowMs,
+                                        probeOk = false,
+                                        headerName = null,
+                                        platformCount = 0,
+                                        minMs = 0L,
+                                    )?.let { cache[candidate.url] = it }
                                 } else {
                                     usable += ProbeUsableItem(
                                         url = candidate.url,
@@ -284,14 +343,14 @@ object SourceBatchProber {
                                         minResponseMs = passed.platforms.minOf { it.responseTimeMs },
                                         scriptText = passed.scriptText,
                                     )
-                                    cache[candidate.url] = ProbeCacheEntry(
+                                    cacheEntryAfterProbe(
                                         sha = candidate.sha,
-                                        alive = true,
+                                        nowMs = nowMs,
+                                        probeOk = true,
                                         headerName = passed.headerName,
                                         platformCount = passed.platforms.size,
                                         minMs = passed.platforms.minOf { it.responseTimeMs },
-                                        ts = System.currentTimeMillis(),
-                                    )
+                                    )?.let { cache[candidate.url] = it }
                                 }
                             }
                         }
@@ -364,11 +423,16 @@ object SourceBatchProber {
                 ?: downloadScript(item.url)
             if (text == null) {
                 failed++
+                // 疑点11（第 3 轮冒烟"失败 4 个原因未深查"）：导入失败此前零痕迹——
+                // 探测判活（download+engine+直链探测全过）与导入落库不等价，逐条留痕。
+                Log.w("SourceBatch", "import failed (no text) ${item.fileName} sha=${item.sha.take(8)}")
                 continue
             }
             saveScriptBySha(context, item.sha, text)
             val entity = runCatching {
                 manager.importScriptForProbe(text, item.url, imported)
+            }.onFailure {
+                Log.w("SourceBatch", "import failed ${item.fileName}: ${it.message?.take(120)}")
             }.getOrNull()
             if (entity == null) {
                 failed++

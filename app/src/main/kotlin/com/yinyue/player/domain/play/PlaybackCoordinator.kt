@@ -146,6 +146,20 @@ class PlaybackCoordinator private constructor(private val context: Context) {
     private var playingCacheUrl: String? = null
 
     /**
+     * 当前起播链的平台归属（根因⑪配套，2026-11-22 真机 22547 实锤）：播放中解析坏容器
+     * （PARSING 族 UnrecognizedInputFormatException，mg 对山水之间/分手快乐整池返回
+     * 非音频容器）要记到平台头上（platformRejectsBySong），否则断点重竞速的全新竞速
+     * 不知道记仇，mg 以解析速度优势反复当选冠军（真机 race#3→#4 全 mg、分手快乐撞满
+     * 2 次重试上限 →「播放中断且重试已耗尽」自动下一首跳歌）。带纪元戳：B站兜底/
+     * 本地文件不经 playResolved 起播，纪元不匹配不记，防错记到脚本平台头上。
+     */
+    @Volatile
+    private var playingLinkPlatform: String? = null
+
+    @Volatile
+    private var playingLinkPlatformEpoch: Int = Int.MIN_VALUE
+
+    /**
      * 起播时长校验剔除的链（按歌分组，2026-11-20 真机实锤）：kw 对九张机稳定返回
      * 205s 剪辑版（查找表 244s），元数据谎报时长骗过候选侧 ±5s 窗口，每次竞速都赢
      * → 每次起播先白放 1.5-2s 错版本再被 ±5s 校验剔除 → "链接跳几次、时长变几次"。
@@ -208,6 +222,30 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                 if (mid.musicId <= 0L) return@collect          // MV 线有自己的恢复路径
                 if (mid.exhausted) return@collect              // 起播链失败分支已在处理
                 if (err.epoch != PlayerController.lastStartEpoch) return@collect // 旧纪元错误
+                // 根因⑪（2026-11-22 真机 22547 实锤）：解析坏容器（3000-3999 PARSING 族，
+                // UnrecognizedInputFormatException 实锤 3003）此前不计任何剔除 → 断点重竞速
+                // 走全新竞速，mg 坏池以解析速度优势反复当选冠军（山水之间 race#3→#4 撞 2 次；
+                // 分手快乐撞满 2 次重试上限 →「播放中断且重试已耗尽」自动下一首跳歌）。
+                // 与 ±5s 时长剔除/起播失败同性质 = 该平台对本歌池子可疑：链级记仇
+                // （durationRejectedBySong，坏链不再进候选）+ 平台级计数（platformRejectsBySong，
+                // ≥2 降级；全新竞速冠军挑选配套 pickRaceChampion，测试钉住）。仅记脚本平台：
+                // 纪元不匹配（B站兜底/本地文件起播）不记，防错记。
+                val parseFailPlatform = playingLinkPlatform
+                if (parseErrorCountsTowardPlatformReject(err.errorCode) &&
+                    err.epoch == playingLinkPlatformEpoch &&
+                    parseFailPlatform != null && parseFailPlatform != "local"
+                ) {
+                    platformRejectsBySong.getOrPut(mid.musicId) { java.util.concurrent.ConcurrentHashMap() }
+                        .merge(parseFailPlatform, 1, Int::plus)
+                    mid.playingLinkId?.let { lid ->
+                        durationRejectedBySong.getOrPut(mid.musicId) { java.util.Collections.synchronizedSet(HashSet<Long>()) }
+                            .add(lid)
+                    }
+                    android.util.Log.w(
+                        "YY-END",
+                        "解析坏容器计平台剔除：$parseFailPlatform（剔次=${platformRejectsFor(mid.musicId)[parseFailPlatform]}）「${mid.songName}」",
+                    )
+                }
                 // 重试耗尽（2026-11-15 用户报告"第一首歌 seek 后半段直接暂停"）：
                 // 旧版重试用尽后播放器停在 IDLE 无人恢复 = 用户看到"暂停"。
                 // 播放中断且 2 次断点重试都没救回来 = 该曲已无法继续播 → 自动下一首。
@@ -941,7 +979,22 @@ class PlaybackCoordinator private constructor(private val context: Context) {
             val epoch = PlayerController.playUrl(resolved.url, music.songName, music.artistName, music.durationMs, music.coverUrl)
             if (startPos > 0) PlayerController.seekTo(startPos)
             lastStartEpoch = epoch
-            if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) return false
+            // 根因⑪配套：记录本次起播链的平台归属（与纪元绑定，播放中解析错误据此计平台剔除）
+            playingLinkPlatform = link.platform
+            playingLinkPlatformEpoch = epoch
+            // 疑点7 口径统一（第 3 轮冒烟实锤 07:17:32/07:23:02 亚军接播 #2@kw→#3@kw）：
+            // 起播失败此前不计平台剔除计数 → 同平台坏池在"0字节卡死/起播超时"形态下
+            // 可以连踢任意多条（root cause ⑩ 只覆盖 ±5s 时长剔除形态）。真实起播失败
+            // （有起播窗且未被新请求取代）与时长剔除同性质 = 该平台对本歌池子可疑，
+            // 计入计数 ≥2 即降级（pickNextRunnerUp 语义不变，由测试钉住）。
+            val startWindowMs = budgetWithin(deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)
+            if (!awaitStartWithin(epoch, deadlineAt, AWAIT_START_TIMEOUT_MS, MIN_BOOT_AWAIT_MS)) {
+                if (startFailureCountsTowardPlatformReject(startWindowMs, supersededByNewerRequest(lastStartEpoch))) {
+                    platformRejectsBySong.getOrPut(musicId) { java.util.concurrent.ConcurrentHashMap() }
+                        .merge(link.platform, 1, Int::plus)
+                }
+                return false
+            }
             // 时长校验 = 用户方案"标准原版时长查找表"（2026-11-15）落地：
             // 查找表 = 实体聚合时多平台时长**众数**（SearchDispatcher.bestDurationOf，
             // 多平台一致的那个即网上可查的标准原版时长），持久化在 music.durationMs 跨会话使用。
@@ -1119,7 +1172,18 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         } else {
             SourceResolution.fastRaceRanked(context, raceLinks, music, budgetMs = raceBudget)
         }
-        val winner = ranked.firstOrNull()
+        // 根因⑪（2026-11-22 真机实锤）：全新竞速（断点重竞速/2s 抖动重试）不知道平台记仇
+        // ——mg 解析坏池以解析速度优势反复当选冠军（race#3→#4 全 mg）。冠军挑选走
+        // pickRaceChampion（纯函数，与 pickNextRunnerUp 的 <2 语义一致）：仍有未剔平台
+        // 候选时不给毒池冠军位；全部候选都被剔 ≥2 时回退原序首条（宁试可疑不判死）。
+        val winner = pickRaceChampion(ranked, platformRejectsFor(musicId))
+        if (winner != null && ranked.isNotEmpty() && winner !== ranked.first()) {
+            android.util.Log.w(
+                "YY-SPEED",
+                "毒池冠军降级：跳过已剔平台 ${ranked.first().link.platform}" +
+                    "（剔次=${platformRejectsFor(musicId)[ranked.first().link.platform]}）→ ${winner.link.platform}",
+            )
+        }
         android.util.Log.i(
             "YY-SPEED",
             "竞速解析 ${System.currentTimeMillis() - raceT0}ms → ${winner?.link?.platform ?: "无可播"}，" +
@@ -1228,7 +1292,14 @@ class PlaybackCoordinator private constructor(private val context: Context) {
                     "YY-SPEED",
                     "慢轮#$round 检测 ${System.currentTimeMillis() - raceT1}ms → ${race.playable.size} 条可播（${remaining.size} 条候选）",
                 )
-                for (attempt in race.playable) {
+                // 疑点3（第 3 轮冒烟 07:14:35-40 起风了 tx,tx,tx 三连）：慢轮串行起播此前
+                // 按就绪原序，同平台坏池在"探测可播但起播 0 字节"形态下连踢（起播失败
+                // 现已计入平台计数，见 playResolved）。复用 pickNextRunnerUp（纯函数，已
+                // 钉死）：被剔 ≥2 的平台降级到队尾，宁试可疑不判死。
+                var slowPending = race.playable
+                while (slowPending.isNotEmpty()) {
+                    val attempt = pickNextRunnerUp(slowPending, tried, platformRejectsFor(musicId)) ?: break
+                    slowPending = slowPending.filter { it.link.id != attempt.link.id }
                     val link = attempt.link
                     val resolved = attempt.resolved
                     tried.add(link.id)
@@ -1791,11 +1862,44 @@ class PlaybackCoordinator private constructor(private val context: Context) {
         }
 
         /**
+         * 全新竞速冠军挑选（纯函数，根因⑪配套）：平台剔除计数 ≥2 的候选不再自动获得
+         * 冠军位——断点重竞速/2s 抖动重试走全新竞速，不知道链级/平台级记仇，mg 解析
+         * 坏池以解析速度优势反复当选（真机 2026-11-22：山水之间 mg 撞 2 次、分手快乐
+         * mg 撞满重试上限→跳歌）。仍有未剔平台候选时冠军让位；全部候选都被剔 ≥2 时
+         * 回退原序首条（宁试可疑平台不判死，pickNextRunnerUp 同语义）。
+         */
+        internal fun pickRaceChampion(
+            ranked: List<SourceResolution.Attempt>,
+            platformRejects: Map<String, Int>,
+        ): SourceResolution.Attempt? =
+            ranked.firstOrNull { (platformRejects[it.link.platform] ?: 0) < 2 } ?: ranked.firstOrNull()
+
+        /**
+         * 播放中错误是否计入平台剔除（纯函数，根因⑪配套）：3000-3999 PARSING 族
+         * （UnrecognizedInputFormatException 实锤 3003）= 容器非音频，与 ±5s 时长剔除/
+         * 起播失败同性质（该平台对本歌池子可疑）。IO 族（2000-2999，缓存淘汰/尾部死区，
+         * 有专属自愈路径）与播放停滞（15s 无推进，链路问题）不算——那些不是平台池子问题。
+         */
+        internal fun parseErrorCountsTowardPlatformReject(errorCode: Int): Boolean =
+            errorCode in 3000..3999
+
+        /**
          * 连切是否跳过慢轮（纯函数，根因⑤配套）：连切砍慢轮省时间，但本次起播发生过
          * 时长校验剔除时不得砍——剔除证明元数据说谎、正确源在慢平台，慢轮是唯一救场。
          */
         internal fun skipSlowRoundForRapid(rapid: Boolean, hadDurationReject: Boolean): Boolean =
             rapid && !hadDurationReject
+
+        /**
+         * 起播失败是否计入平台剔除计数（纯函数，疑点7 口径统一配套，2026-11-22）：
+         * 真实起播失败（0字节卡死/起播超时）与 ±5s 时长剔除同性质 = 该平台对本歌的
+         * 池子可疑（R3 实锤：亚军接播 #2@kw→#3@kw 两次 2 连同平台，[起播等待超时]
+         * +已剔平台={}，无时长剔除 → 旧口径计数恒空 → 降级永不触发）。
+         * 不计的两种情况：无起播窗判死（全局预算之过，RC1 已给冠军 fresh 窗兜底）；
+         * 已被新请求取代（播放权归新链，失败归属不明）。
+         */
+        internal fun startFailureCountsTowardPlatformReject(startWindowMs: Long?, superseded: Boolean): Boolean =
+            startWindowMs != null && !superseded
 
         /**
          * 引擎未就绪是否需要等待（纯函数，根因⑥配套）：整链一次脚本都没尝试过
