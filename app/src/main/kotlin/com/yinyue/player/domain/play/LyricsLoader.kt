@@ -20,6 +20,9 @@ class LyricsLoader(
 
     fun beginTrack(musicId: Long) {
         currentMusicId = musicId
+        // 切歌瞬间先清空旧歌词，避免新歌词还在网络加载时界面整屏挂着上一首歌词
+        // （用户报告：点下一首后界面仍显示上一首）。新歌词到达后由回调覆写。
+        onLyric(null)
         scope.launch {
             val music = db.musicDao().findById(musicId) ?: return@launch
             val links = db.audioLinkDao().listValidByMusicOrdered(musicId)

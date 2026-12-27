@@ -1,5 +1,6 @@
 package com.yinyue.player.domain.play
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,5 +118,26 @@ class TailStallSkipTest {
         assertTrue(
             PlaybackCoordinator.tailStallSkip(true, false, dur - 1_000, dur, 8_000L),
         )
+    }
+
+    // ---------- 第 3 类用户问题：单曲放到最后约剩 2s 停止、车机已显示下一首 ----------
+
+    @Test
+    fun `声明时长比实际流长时_以实际时长判贴尾（剩2s是正常收尾不是死区）`() {
+        val actual = 220_000L          // 流实际 220s
+        val declared = 244_000L        // 元数据声明 244s（B站音轨/剪辑源常见）
+        val base = PlaybackCoordinator.tailDeadZoneBase(actual, declared)
+        assertEquals(actual, base)
+        // 播到 218s：距实际末尾 2s，但距声明末尾 26s——旧口径不判贴尾；
+        // 这里断言的是基准选择正确，且实际末尾仍按 2s 死区生效
+        assertTrue(PlaybackCoordinator.tailStallSkip(true, false, 218_000L, base, 8_000L))
+        // 播到 200s：距实际末尾 20s，不在死区 → 不得切歌
+        assertFalse(PlaybackCoordinator.tailStallSkip(true, false, 200_000L, base, 8_000L))
+    }
+
+    @Test
+    fun `实际时长缺失时回退声明时长`() {
+        assertEquals(244_000L, PlaybackCoordinator.tailDeadZoneBase(0L, 244_000L))
+        assertEquals(0L, PlaybackCoordinator.tailDeadZoneBase(0L, 0L))
     }
 }

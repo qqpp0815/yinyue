@@ -4,11 +4,13 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,8 +45,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -59,11 +59,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -477,6 +484,12 @@ private fun BlackDisc(rotationDegrees: () -> Float) {
  * 收进本组件后，重组范围只有这一条进度条。
  * 拖动期间用本地位置（1:1 跟手，不被轮询值顶回），只在松手时 seek 一次
  * （seek 会 flush 播放器，逐帧 seek 必然卡顿）。
+ *
+ * 滑杆实现（疑点7 根因修复，2026-11-28）：不再用 Material3 Slider——1.3.0 的点击/拖动
+ * 值映射带拇指行程内缩（aar 字节码实证：SliderState.dispatchRawDelta 把 rawOffset clamp 到
+ * [thumbWidth/2, totalWidth-thumbWidth/2] 再线性映射），点击条 95% 坐标得到 ≈99% 的值
+ * （第 1 轮冒烟实测 221-326s 三曲一致：落点距曲尾 2-3s）。改用 [LinearSeekSlider]
+ * 全节点 bounds 线性映射，「点哪儿是哪儿」。
  */
 @Composable
 private fun PlayerProgressBar(
@@ -493,22 +506,112 @@ private fun PlayerProgressBar(
     val shown = if (draggingNow) dragMs() else livePosition.toFloat().coerceIn(0f, durationF)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(fmt(shown.toLong()), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Slider(
-            value = shown.coerceIn(0f, durationF),
-            onValueChange = {
+        LinearSeekSlider(
+            fraction = (shown / durationF).coerceIn(0f, 1f),
+            enabled = durationMs > 0,
+            onSeekFraction = { f ->
                 if (!dragging()) onDragStart()
-                onDrag(it)
+                onDrag(f * durationF)
             },
-            onValueChangeFinished = onDragFinished,
-            valueRange = 0f..durationF,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-            colors = SliderDefaults.colors(
-                thumbColor = YinYueColors.Red,
-                activeTrackColor = YinYueColors.Red,
-                inactiveTrackColor = MaterialTheme.colorScheme.outline,
-            ),
+            onSeekFinished = onDragFinished,
+            modifier = Modifier.weight(1f),
+            activeColor = YinYueColors.Red,
+            inactiveColor = MaterialTheme.colorScheme.outline,
         )
         Text(fmt(durationMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * 进度条坐标 → 播放进度（纯函数，疑点7 修复配套）：全节点 bounds 线性映射，值 = x / 节点宽。
+ * Material3 1.3.0 Slider 的映射是 (x-thumbR)/(w-2·thumbR)（拇指内缩），本函数是修复后
+ * 唯一映射口径；单测 [SeekBarMappingTest] 钉住冒烟实测形态（95% 坐标 → 95% 进度）。
+ */
+internal fun seekBarFraction(xPx: Float, nodeWidthPx: Float): Float =
+    if (nodeWidthPx <= 0f) 0f else (xPx / nodeWidthPx).coerceIn(0f, 1f)
+
+/**
+ * 线性映射进度条（疑点7 根因修复，2026-11-28）。
+ *
+ * 映射口径：点击/拖动 x 相对**节点 bounds 全宽**线性取值（[seekBarFraction]），
+ * 不做拇指行程内缩。pointerInput/onSizeChanged 挂在外层 Box、8dp 视觉留白只作用于
+ * 轨道绘制——节点 bounds（uiautomator 取到的外框）与映射基准一致，冒烟「95% 坐标」
+ * 的坐标换算（x-左缘）/全宽 与播放进度逐位对应。
+ * 视觉与原 M3 Slider 对齐：4dp 圆角轨道 + 20dp 圆拇指；点击 = 一次 seek（对齐原
+ * M3 tap→onValueChangeFinished 语义），拖动 1:1 跟手、松手由调用方 seek 一次。
+ */
+@Composable
+private fun LinearSeekSlider(
+    fraction: Float,
+    enabled: Boolean,
+    onSeekFraction: (Float) -> Unit,
+    onSeekFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+    activeColor: Color,
+    inactiveColor: Color,
+) {
+    Box(
+        modifier = modifier
+            .height(32.dp)
+            // 无障碍/自动化读数：progressBarRangeInfo 让 TalkBack 播报进度、uiautomator
+            // 把本节点暴露为 SeekBar（contentDescription 定位），替代原 M3 Slider 的语义
+            .semantics {
+                contentDescription = "播放进度"
+                progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+            }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectTapGestures { offset ->
+                    onSeekFraction(seekBarFraction(offset.x, size.width.toFloat()))
+                    onSeekFinished()
+                }
+            }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        onSeekFraction(seekBarFraction(offset.x, size.width.toFloat()))
+                    },
+                    onDragEnd = onSeekFinished,
+                    onDragCancel = onSeekFinished,
+                ) { change, _ ->
+                    onSeekFraction(seekBarFraction(change.position.x, size.width.toFloat()))
+                    change.consume()
+                }
+            },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
+        ) {
+            val trackH = 4.dp.toPx()
+            val thumbR = 10.dp.toPx()
+            val cy = size.height / 2f
+            val trackW = size.width
+            val thumbX = (fraction * trackW).coerceIn(0f, trackW)
+            // 未播轨道
+            drawRoundRect(
+                color = inactiveColor,
+                topLeft = Offset(0f, cy - trackH / 2f),
+                size = Size(trackW, trackH),
+                cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
+            )
+            // 已播轨道（到拇指处）
+            drawRoundRect(
+                color = activeColor,
+                topLeft = Offset(0f, cy - trackH / 2f),
+                size = Size(thumbX, trackH),
+                cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
+            )
+            // 拇指（中心按 fraction 落位，端点内收防溢出节点——仅视觉，不改映射）
+            drawCircle(
+                color = activeColor,
+                radius = thumbR,
+                center = Offset(thumbX.coerceIn(thumbR, (trackW - thumbR).coerceAtLeast(thumbR)), cy),
+            )
+        }
     }
 }
 

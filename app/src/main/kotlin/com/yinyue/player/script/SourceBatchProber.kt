@@ -79,9 +79,18 @@ object SourceBatchProber {
     private val progress = MutableStateFlow(SourceProbeProgress())
     val progressState: StateFlow<SourceProbeProgress> = progress
 
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    /**
+     * 整呼叫硬顶（第 5 轮冒烟疑点5 实锤，2026-11-28）：connectTimeout/readTimeout 只约束
+     * 建连与相邻字节间隔——慢滴流响应（服务器持续小流量供字节）可无限绕过 readTimeout，
+     * 实测『春日影 v1.js』下载挂起把探测卡死在 293/300 达 25 分钟（force-stop 才脱困）。
+     * callTimeout 是整个呼叫（DNS+建连+读完全部字节）的绝对上限，慢滴流到点必断。
+     */
+    internal const val PROBE_CALL_TIMEOUT_MS = 30_000L
+
+    internal val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(PROBE_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .build()
 
     private val semaphore = Semaphore(PROBE_CONCURRENCY)
@@ -402,6 +411,8 @@ object SourceBatchProber {
         val imported: Int,
         val sameNameUpdated: Int,
         val failed: Int,
+        /** 失败明细（第 4 轮冒烟疑点6：失败 3 条此前 UI/logcat 双双无因可查），供 UI 消息与取证 */
+        val failureDetail: String = "",
     )
 
     /**
@@ -416,6 +427,7 @@ object SourceBatchProber {
         var imported = 0
         var sameNameUpdated = 0
         var failed = 0
+        val failureDetails = java.util.Collections.synchronizedList(ArrayList<String>())
         val existingNames = manager.allScriptsOnce().map { it.name.trim().lowercase() }.toHashSet()
         for (item in items) {
             val text = item.scriptText
@@ -423,6 +435,7 @@ object SourceBatchProber {
                 ?: downloadScript(item.url)
             if (text == null) {
                 failed++
+                failureDetails.add("${item.fileName}: 无脚本文本（sha 读盘与下载均失败）")
                 // 疑点11（第 3 轮冒烟"失败 4 个原因未深查"）：导入失败此前零痕迹——
                 // 探测判活（download+engine+直链探测全过）与导入落库不等价，逐条留痕。
                 Log.w("SourceBatch", "import failed (no text) ${item.fileName} sha=${item.sha.take(8)}")
@@ -433,6 +446,7 @@ object SourceBatchProber {
                 manager.importScriptForProbe(text, item.url, imported)
             }.onFailure {
                 Log.w("SourceBatch", "import failed ${item.fileName}: ${it.message?.take(120)}")
+                failureDetails.add("${item.fileName}: ${it.message?.take(80) ?: it.javaClass.simpleName}")
             }.getOrNull()
             if (entity == null) {
                 failed++
@@ -442,7 +456,10 @@ object SourceBatchProber {
             if (norm in existingNames) sameNameUpdated++ else existingNames += norm
             imported++
         }
-        ImportSelectedResult(imported, sameNameUpdated, failed)
+        ImportSelectedResult(
+            imported, sameNameUpdated, failed,
+            failureDetail = failureDetails.take(5).joinToString("；"),
+        )
     }
 
     // ---------- 探测/下载实现 ----------

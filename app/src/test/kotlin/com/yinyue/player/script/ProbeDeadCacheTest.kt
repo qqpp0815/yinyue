@@ -130,6 +130,46 @@ class ProbeDeadCacheTest {
         )
     }
 
+    // ---------- ④ 分类全量性（第 4 轮冒烟疑点4 配套，2026-11-28） ----------
+    //
+    // 实锤：第 4 轮"可用 64 + 死链跳过 235 = 299 ≠ 候选 300，有 1 条未计入"——
+    // 代码层不变量：collect 循环对每条候选恰走一个分支（REUSE_ALIVE→usable 且
+    // skippedUnchanged⊆usable、SKIP_DEAD→skippedDead、REPROBE→usable 或 skippedDead），
+    // 结构上 usable+skippedDead ≡ unique.size，不存在"未计入任何分类"的候选。
+    // 299/300 的 1 条差值来自被 force-stop 打断的首轮探测残账（35/300 卡死 8 分钟），
+    // 跨轮对账混入，非应用缺陷。本测试钉住裁决函数的全量性（任意输入必有唯一归桶）。
+
+    @Test
+    fun `裁决全量性_任意缓存与指纹组合必归入三类之一（不存在未计入桶）`() {
+        val shas = listOf<String?>(null, "", "abc123", "old", "new")
+        val alives = listOf(false, true)
+        val tss = listOf(0L, 1_000L, 1_000L + SourceBatchProber.DEAD_CACHE_TTL_MS)
+        for (cachedSha in shas) {
+            for (alive in alives) {
+                for (ts in tss) {
+                    for (treeSha in listOf("abc123", "new")) {
+                        val d = SourceBatchProber.cacheDecisionWithTtl(
+                            cachedSha = cachedSha, cachedAlive = alive,
+                            cachedTs = ts, treeSha = treeSha,
+                            nowMs = 1_000L + 60_000L,
+                        )
+                        assertTrue(
+                            "裁决必须落在三类桶内（cachedSha=$cachedSha alive=$alive ts=$ts treeSha=$treeSha → $d）",
+                            d == CacheDecision.REUSE_ALIVE || d == CacheDecision.SKIP_DEAD || d == CacheDecision.REPROBE,
+                        )
+                        // 桶语义：REUSE_ALIVE 计入 usable（skippedUnchanged 是其子集），
+                        // SKIP_DEAD 计入死链，REPROBE 最终归 usable 或死链——无一漏桶
+                        when (d) {
+                            CacheDecision.REUSE_ALIVE -> assertTrue(alive)
+                            CacheDecision.SKIP_DEAD -> assertFalse(alive)
+                            CacheDecision.REPROBE -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     fun `指纹变化仍 REPROBE（源更新必须重探，时效不影响活源口径）`() {
         assertEquals(

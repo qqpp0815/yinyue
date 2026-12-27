@@ -13,8 +13,8 @@ android {
         applicationId = "com.yinyue.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 134
-        versionName = "0.13.94"
+        versionCode = 169
+        versionName = "0.14.31"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -86,21 +86,3 @@ dependencies {
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

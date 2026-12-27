@@ -116,8 +116,10 @@ class SourceManageViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _state.value = _state.value.copy(message = "导入中…（${items.size} 个）")
             val r = SourceBatchProber.importSelected(getApplication(), items)
+            // 疑点6（第 4 轮冒烟）：失败条目此前只有计数无原因——附失败明细供取证
             _state.value = _state.value.copy(
-                message = "已导入 ${r.imported}（同名更新 ${r.sameNameUpdated}），失败 ${r.failed}",
+                message = "已导入 ${r.imported}（同名更新 ${r.sameNameUpdated}），失败 ${r.failed}" +
+                    (r.failureDetail.takeIf { it.isNotBlank() }?.let { "：$it" } ?: ""),
             )
         }
     }

@@ -59,8 +59,37 @@ class WyProvider : SourceProvider {
         "origin" to "https://music.163.com",
     )
 
-    override suspend fun search(keyword: String, page: Int, limit: Int): SearchPage =
-        searchWithRetry(keyword, page, limit, retryNum = 0)
+    /**
+     * 搜索：先走 eapi 加密接口；eapi 被风控（实测返回 `code=405 操作频繁，请稍候再试`）
+     * 或空结果时回退网页版明文 `cloudsearch/pc` 接口（2026-12-21 模拟器实测：全库 106
+     * 首歌也 0 条 wy 链接，压力测试平台覆盖缺 wy，根因即 eapi 搜索被限频）。
+     */
+    override suspend fun search(keyword: String, page: Int, limit: Int): SearchPage {
+        val viaEapi = runCatching { searchWithRetry(keyword, page, limit, retryNum = 0) }.getOrNull()
+        if (viaEapi != null && viaEapi.list.isNotEmpty()) return viaEapi
+        val viaWeb = runCatching { searchWeb(keyword, page, limit) }.getOrNull().orEmpty()
+        if (viaWeb.isEmpty()) {
+            throw PlatformException(
+                "wy_search_failed",
+                "wy eapi 与网页版搜索均无结果（keyword=$keyword）",
+            )
+        }
+        android.util.Log.i(
+            "YY-SPEED",
+            "wy eapi 搜索不可用，回退网页版 cloudsearch：keyword=$keyword page=$page 结果=${viaWeb.size}",
+        )
+        return SearchPage(viaWeb, page, viaWeb.size, 1)
+    }
+
+    /** 网页版明文搜索（回退路径）：响应 song 字段与歌单接口一致，复用 [parseTracks] */
+    private suspend fun searchWeb(keyword: String, page: Int, limit: Int): List<RawTrack> {
+        val offset = limit * (page - 1)
+        val q = java.net.URLEncoder.encode(keyword, "UTF-8")
+        val body = http.getString(
+            "https://music.163.com/api/cloudsearch/pc?s=$q&type=1&limit=$limit&offset=$offset",
+        )
+        return parseWebSearch(body)
+    }
 
     private suspend fun searchWithRetry(keyword: String, page: Int, limit: Int, retryNum: Int): SearchPage {
         if (retryNum > 3) throw PlatformException("tryMaxNum", "wy search retry exhausted")
@@ -223,6 +252,16 @@ class WyProvider : SourceProvider {
                     extras = emptyMap(),
                 )
             }.getOrNull()
+        }
+
+        /** 网页版 cloudsearch 响应解析（先取 result.songs 再走 [parseTracks]） */
+        fun parseWebSearch(body: String): List<RawTrack> {
+            val songs = runCatching {
+                JsonParser.parseString(body).asJsonObject
+                    .getAsJsonObject("result")
+                    ?.getAsJsonArray("songs")
+            }.getOrNull() ?: return emptyList()
+            return parseTracks(songs)
         }
 
         /** 内置榜单（bangid 取自落雪 wy/leaderboard.js，挑常用的若干个） */

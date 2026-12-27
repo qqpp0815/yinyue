@@ -42,3 +42,19 @@ nul
 !**/src/test/**/*.xml
 **/*.bad-backup
 app/graphify-out/
+
+# Local test-run scratch artifacts (not part of app/build)
+db_dump.json
+debug-yinyue.db
+device-logs/
+full1*-round*.txt
+full1*-3rounds-status.txt
+log/
+newhits.txt
+query_db.py
+restart-emu.txt
+run-full*-3rounds.ps1
+run-full*-3rounds.ps1
+runtime_live*.txt
+runtime_log*.txt
+gradle-test-bg.log

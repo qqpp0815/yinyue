@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -178,5 +179,74 @@ class RaceCollectorTest {
             RaceCollector.collectRace(budgetMs = 1_000L, maxResults = 0, spawnWorkers = noop)
         }
         assertTrue(got.isEmpty() && got2.isEmpty())
+    }
+}
+
+/**
+ * 引擎结论收集终止条件回归（2026-12-05 三 AVD 真实网络实锤）：
+ *
+ * 旧实现 `Channel<Resolved?>` + `trySend(null)`：失败结论被 Channel 当作空元素丢弃，
+ * 所有引擎都失败时收集端收不到任何消息 → 只能等满 3.5s 超时。日志实锤 5 平台同时
+ * "error StandaloneCoroutine was cancelled" → 竞速 1.6s 判无可播 → 慢轮/引擎重试再
+ * 各等一轮 → 全局预算吃光 → 落 B 站兜底。
+ */
+class EngineVerdictCollectorTest {
+
+    @Test
+    fun `拿到冠军立即收场`() {
+        assertTrue(MusicUrlResolver.raceCollectorDone(true, 1, 5, channelClosed = false))
+    }
+
+    @Test
+    fun `全部引擎都失败也要立即收场_不能等满预算`() {
+        assertTrue(MusicUrlResolver.raceCollectorDone(false, 5, 5, channelClosed = false))
+    }
+
+    @Test
+    fun `还有引擎未出结论且无冠军时继续等`() {
+        assertFalse(MusicUrlResolver.raceCollectorDone(false, 4, 5, channelClosed = false))
+        assertFalse(MusicUrlResolver.raceCollectorDone(false, 0, 5, channelClosed = false))
+    }
+
+    @Test
+    fun `通道关闭即收场`() {
+        assertTrue(MusicUrlResolver.raceCollectorDone(false, 2, 5, channelClosed = true))
+    }
+
+    @Test
+    fun `慢轮预算取消的子任务不得记入finished`() {
+        val finished = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Long, Boolean>())
+        kotlinx.coroutines.runBlocking {
+            RaceCollector.collectRace<Long>(budgetMs = 200L) { workerScope, sink ->
+                workerScope.launch {
+                    var completed = false
+                    try {
+                        kotlinx.coroutines.delay(50)
+                        sink.emit(1L)
+                        completed = true
+                    } finally {
+                        if (completed) finished.add(1L)
+                    }
+                }
+                workerScope.launch {
+                    var completed = false
+                    try {
+                        // runCatching 不得吞掉 CancellationException 而误把未完成任务标为 completed
+                        try {
+                            kotlinx.coroutines.delay(2_000)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                        }
+                        completed = true
+                    } finally {
+                        if (completed) finished.add(2L)
+                    }
+                }
+            }
+            kotlinx.coroutines.delay(100)
+        }
+        assertTrue("正常完成的链应记入 finished", 1L in finished)
+        assertFalse("超时取消的链不得记入 finished（否则后续慢轮被跳过且兜底被锁）", 2L in finished)
     }
 }

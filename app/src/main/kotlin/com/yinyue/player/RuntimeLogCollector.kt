@@ -24,7 +24,7 @@ object RuntimeLogCollector {
     /** 与导出相同的标签白名单（跟随模式只收这些行，避免无关日志把轮转打满） */
     val TAGS = listOf(
         "YY-SPEED", "YY-SKIP", "YY-END", "YY-PROBE", "YY-WARM",
-        "YY-QUEUE", "YY-FOCUS", "YY-DL", "YY-SOURCE", "YY-DEBUG",
+        "YY-QUEUE", "YY-FOCUS", "YY-CAR", "YY-DL", "YY-SOURCE", "YY-DEBUG",
         "ScriptHealth", "YinYue",
     )
 

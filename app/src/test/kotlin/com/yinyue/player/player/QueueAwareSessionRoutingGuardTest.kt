@@ -1,11 +1,11 @@
 package com.yinyue.player.player
 
 import androidx.media3.common.MediaItem
+import com.yinyue.player.domain.play.PlaybackQueue
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-
 /**
  * 单 tap 双 playInternal 回归守卫（疑点2 根因修复，2026-11-21 冒烟 15:20/15:30 两进程实锤）：
  *
@@ -42,6 +42,54 @@ class QueueAwareSessionRoutingGuardTest {
             "setMediaItem override 消失 —— 同进程直调 setMediaItem 的路径（若有）会绕过 live URI 捕获",
             names.contains("setMediaItem"),
         )
+    }
+
+    @Test
+    fun `replaceMediaItem 必须被覆写（live 直链权威的第三个写入点）`() {
+        // 2026-12-05 会话冒烟根因：MediaController.replaceMediaItem 经 IPC 落到
+        // PlayerWrapper.replaceMediaItem → QueueAwarePlayer；不覆写则 ForwardingPlayer
+        // 原样透传，pendingLiveUri 仍停留在上一首，随后任意一次队列同步都会把
+        // 新直链覆盖成旧值（底层 READY、控制器 BUFFERING→IDLE、isPlaying 永不触发）。
+        val names = QueueAwarePlayer::class.java.declaredMethods.map { it.name }
+        assertTrue(
+            "QueueAwarePlayer 缺少 replaceMediaItem 覆写 —— 会话换曲后 live URI 权威不更新，" +
+                "队列同步会用上一首直链覆盖新直链（第 3/4 类问题会话形态回归）",
+            names.contains("replaceMediaItem"),
+        )
+        assertTrue(
+            "QueueAwarePlayer 缺少 replaceMediaItems 覆写 —— 区间替换路径同样会绕过 live URI 捕获",
+            names.contains("replaceMediaItems"),
+        )
+    }
+
+    @Test
+    fun `旧曲 live 身份与目标队列项不同必须判 stale`() {
+        assertTrue(CarPlaylistSync.isStaleLiveIdentity("晴天", "周杰伦", "勇气", "梁静茹"))
+        assertTrue(CarPlaylistSync.isStaleLiveIdentity("晴天", "周杰伦", "晴天", "翻唱歌手"))
+        assertTrue(CarPlaylistSync.isStaleLiveIdentity(null, "周杰伦", "晴天", "周杰伦"))
+    }
+
+    @Test
+    fun `同一首歌队列重排不判 stale`() {
+        assertFalse(CarPlaylistSync.isStaleLiveIdentity("晴天", "周杰伦", "晴天", "周杰伦"))
+    }
+
+    @Test
+    fun `无元数据的旧测试 live 保持兼容不判 stale`() {
+        assertFalse(CarPlaylistSync.isStaleLiveIdentity(null, null, "晴天", "周杰伦"))
+        assertFalse(CarPlaylistSync.isStaleLiveIdentity("", "", "晴天", "周杰伦"))
+    }
+
+    @Test
+    fun `live 身份匹配队列目标项时识别为窗口漂移而非 stale`() {
+        val items = listOf(
+            PlaybackQueue.Item.Audio(1, "勇气", "梁静茹"),
+            PlaybackQueue.Item.Audio(2, "晴天", "周杰伦"),
+            PlaybackQueue.Item.Audio(3, "稻香", "周杰伦"),
+        )
+        assertTrue(CarPlaylistSync.liveMatchesQueueTarget("晴天", "周杰伦", items, 1))
+        assertFalse(CarPlaylistSync.liveMatchesQueueTarget("晴天", "周杰伦", items, 2))
+        assertFalse(CarPlaylistSync.liveMatchesQueueTarget("晴天", "周杰伦", items, 9))
     }
 
     @Test

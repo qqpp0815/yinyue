@@ -1,5 +1,6 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -36,6 +37,24 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+
+        <!-- 媒体键路由（车机/耳机/蓝牙）：media3 自带的 MediaButtonReceiver 在
+             API 26+ 只放行 PLAY/PAUSE，NEXT/PREVIOUS 直接丢弃（设备日志
+             "Ignore key event that is not a `play` command"）——车机连切因此丢键。
+             这里改用应用自己的接收器，全量转发到 PlaybackService。 -->
+        <receiver
+            android:name=".player.MediaKeyReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
+        <!-- media3 自带接收器会按包名优先被系统选中（且 API26+ 丢弃 NEXT），
+             移除它，确保媒体键只走 MediaKeyReceiver。 -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            tools:node="remove" />
     </application>
 </manifest>
 

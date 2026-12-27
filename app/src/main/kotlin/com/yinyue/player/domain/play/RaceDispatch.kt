@@ -26,4 +26,19 @@ object RaceDispatch {
 
     /** 竞速编排/收集/墙钟测量专用调度器（进程级单例，daemon 线程随进程退出） */
     val orchestration: CoroutineDispatcher = executor.asCoroutineDispatcher()
+
+    private val resolveExecutor = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(runnable, "YY-ResolveWork").apply { isDaemon = true }
+    }
+
+    /**
+     * 在途脚本解析专用调度器（2026-12-05 三 AVD 实锤配套）：
+     *
+     * 在途解析复用的工作要跑 4–8.5s（脚本 musicUrl 实测耗时），若放在共享
+     * Dispatchers.IO 上，会和竞速 worker、探测、CDN 连接抢同一批线程——
+     * 设备回归 `concurrentRaceOrchestrationsDoNotBlockEachOther` 实测被挤到
+     * 预算内出不了结果（[null, r2]）。解析工作是"慢但必须跑完"的长任务，
+     * 单独 4 线程承载，IO 池只负责短平快的探测/HTTP。
+     */
+    val resolveWork: CoroutineDispatcher = resolveExecutor.asCoroutineDispatcher()
 }

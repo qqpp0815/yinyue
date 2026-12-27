@@ -164,43 +164,53 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
     }
 
     /** 下载脚本文本（在线导入与检查更新共用同一套校验） */
+    /**
+     * 在线导入候选地址（纯函数，便于回归）：首选原始地址，GitHub raw 额外追加
+     * jsDelivr / statically / gitmirror / ghproxy 多个镜像，逐个回退。
+     *
+     * 旧实现把「首选地址返回非 2xx」当成终态直接抛出，镜像分支永远不可达——
+     * GitHub raw 在部分地区/CDN 节点会间歇性 404（三台 AVD 复测：同一 URL
+     * 5554 成功、5556/5558 一次 404 即整条导入失败），用户侧表现就是
+     * 「导入失败 → 无脚本源 → 起播只能落 B 站兜底」（第 2 类问题的放大器）。
+     */
     private fun downloadScript(url: String): String {
-        if (!Regex("^https?://").containsMatchIn(url)) {
-            throw InvalidLxScriptException("请输入 HTTP 链接")
-        }
-        val candidates = buildList {
-            add(url)
-            if (url.startsWith("https://raw.githubusercontent.com/")) {
-                val path = url.removePrefix("https://raw.githubusercontent.com/")
-                add("https://cdn.jsdelivr.net/gh/$path")
-                add("https://ghproxy.net/https://raw.githubusercontent.com/$path")
-            }
-        }
-        var lastError: Exception? = null
+        val candidates = scriptDownloadCandidates(url)
+        if (candidates.isEmpty()) throw InvalidLxScriptException("请输入 HTTP 链接")
+        val failures = mutableListOf<String>()
+        // 总预算：候选最多 7 个，若每个都等 20s，用户侧要空转两分钟。
+        // 单候选 12s、整体 40s，超预算立即放弃剩余候选并汇总原因。
+        val deadline = System.currentTimeMillis() + DOWNLOAD_TOTAL_BUDGET_MS
         for (candidate in candidates) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) {
+                failures += "${candidate.take(72)}: 超出总下载预算（${DOWNLOAD_TOTAL_BUDGET_MS / 1000}s）"
+                continue
+            }
+            val perCallMs = minOf(DOWNLOAD_CALL_TIMEOUT_MS, remaining)
             val client = okhttp3.OkHttpClient.Builder()
                 .followRedirects(true)
                 .followSslRedirects(true)
-                .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(perCallMs, java.util.concurrent.TimeUnit.MILLISECONDS)
                 .build()
             try {
                 val body = client.newCall(
                     okhttp3.Request.Builder().url(candidate).header("User-Agent", "Mozilla/5.0").build(),
                 ).execute().use { resp ->
-                    if (!resp.isSuccessful) throw InvalidLxScriptException("下载失败 HTTP ${resp.code}")
-                    resp.body?.string() ?: throw InvalidLxScriptException("下载内容为空")
+                    if (!resp.isSuccessful) throw InvalidLxScriptException("HTTP ${resp.code}")
+                    resp.body?.string() ?: throw InvalidLxScriptException("内容为空")
                 }
                 if (body.length > MAX_SCRIPT_BYTES) {
-                    throw InvalidLxScriptException("脚本过大（>9MB），已拒绝导入")
+                    throw InvalidLxScriptException("脚本过大（>9MB）")
                 }
                 return body
-            } catch (e: InvalidLxScriptException) {
-                throw e
             } catch (e: Exception) {
-                lastError = e
+                // 单个候选失败（404/超时/空响应）只记录，继续试下一个镜像；
+                // 全部失败才把每个候选的原因合并抛出，便于用户与日志定位。
+                failures += "${candidate.take(72)}: ${e.message ?: e.javaClass.simpleName}"
+            }
         }
-        }
-        throw InvalidLxScriptException("下载失败：${lastError?.message}")
+        Log.w("ScriptManager", "在线导入全部候选失败：" + failures.joinToString(" | "))
+        throw InvalidLxScriptException("下载失败：${failures.joinToString("；")}")
     }
 
     /**
@@ -385,7 +395,7 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
                 }
             }
             engines[id]?.close()
-            engines[id] = engine
+            engines.put(id, engine)?.takeIf { it !== engine }?.close()
             true
         } catch (e: Exception) {
             engines.remove(id)?.close()
@@ -503,7 +513,12 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
     /** 真正的加载实现（单飞已在外层去重）。
      *  先 meta 读元数据 + SQL 层 LENGTH 预检：超大的 scriptText 行**整行装不进 CursorWindow**，
      *  findById 一读就崩（v0.13.49 OPPO 实证）——超限脚本标记失败进入冷却，绝不触发全行读取。 */
-    private suspend fun loadEngineNow(id: String): LxScriptEngine? {
+    private suspend fun loadEngineNow(id: String): LxScriptEngine? = perIdMutex(id).withLock {
+        loadEngineLocked(id)
+    }
+
+    private suspend fun loadEngineLocked(id: String): LxScriptEngine? {
+        engines[id]?.let { return it }
         val meta = db.userScriptDao().findMetaById(id) ?: return null
         if (!meta.enabled) return null
         val len = db.userScriptDao().scriptTextLength(id) ?: return null
@@ -523,7 +538,7 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
         return try {
             val engine = freshEngine(row)
             withTimeout(12_000) { engine.load(row.scriptText, toScriptInfo(row)) }
-            engines[id] = engine
+            engines.put(id, engine)?.takeIf { it !== engine }?.close()
             loadFailedAt.remove(id)
             engine
         } catch (e: Exception) {
@@ -708,6 +723,43 @@ class ScriptManager private constructor(private val db: AppDatabase, private val
     // 用户要源多样性（音源越多复现概率越大）——池上限提到 80，引擎按需加载不致风暴
     private const val MAX_SCRIPTS = 80
         private const val MAX_SCRIPT_BYTES = 9_000_000 // 对齐 lx 在线导入大小上限
+        private const val DOWNLOAD_CALL_TIMEOUT_MS = 12_000L
+        private const val DOWNLOAD_TOTAL_BUDGET_MS = 40_000L
+
+        /**
+         * 在线导入候选地址（纯函数，便于回归）：首选原始地址，GitHub raw 额外追加
+         * jsDelivr / statically / gitmirror / ghproxy 多个镜像，逐个回退。
+         *
+         * 旧实现把「首选地址返回非 2xx」当成终态直接抛出，镜像分支永远不可达——
+         * GitHub raw 在部分地区/CDN 节点会间歇性 404（三台 AVD 复测：同一 URL
+         * 5554 成功、5556/5558 一次 404 即整条导入失败），用户侧表现就是
+         * 「导入失败 → 无脚本源 → 起播只能落 B 站兜底」（第 2 类问题的放大器）。
+         */
+        internal fun scriptDownloadCandidates(url: String): List<String> {
+            if (!Regex("^https?://").containsMatchIn(url)) return emptyList()
+            val rawPrefix = "https://raw.githubusercontent.com/"
+            if (!url.startsWith(rawPrefix)) return listOf(url)
+            // path 形如 owner/repo/branch/文件路径：jsDelivr 必须写成 owner/repo@branch/file，
+            // 少了 @branch 会直接 404（旧实现在三 AVD 上一次 404 就整条导入失败）。
+            val path = url.removePrefix(rawPrefix)
+            val segs = path.split('/')
+            // 2026-12-05 本机实测：gh-proxy.com 0.9s / fastly.jsdelivr 2.3s / cdn.jsdelivr 4.4s
+            // 可用；cdn.statically.io（连接拒绝）、raw.gitmirror.com（DNS 失效）已下线，
+            // 保留只会白等 12s 超时，故剔除。ghproxy.net 仍间歇可用，放最后兜底。
+            return buildList {
+                add(url)
+                add("https://gh-proxy.com/$url")
+                if (segs.size >= 4) {
+                    val owner = segs[0]
+                    val repo = segs[1]
+                    val branch = segs[2]
+                    val file = segs.drop(3).joinToString("/")
+                    add("https://fastly.jsdelivr.net/gh/$owner/$repo@$branch/$file")
+                    add("https://cdn.jsdelivr.net/gh/$owner/$repo@$branch/$file")
+                }
+                add("https://ghproxy.net/$url")
+            }.distinct()
+        }
 
         /** 加载失败后的冷却时间：冷却期内不再尝试加载该脚本（避免每次操作都等 12s 超时） */
         private const val LOAD_FAIL_COOLDOWN_MS = 5 * 60 * 1000L

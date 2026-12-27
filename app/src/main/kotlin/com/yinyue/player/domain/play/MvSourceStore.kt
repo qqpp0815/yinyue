@@ -70,12 +70,7 @@ class MvSourceStore(private val context: Context) {
     /** 本地 m4s 有效性（2026-11-15）：必须是合法 fMP4（ftyp 开头）——
      *  早期版本部分下载的坏文件（垃圾 box）会让 extractor 卡死在 00:00 不动，
      *  校验失败按"无本地文件"处理，起播自动回退网络直链。 */
-    private fun validM4s(file: File): Boolean = runCatching {
-        if (!file.exists() || file.length() < 64) return@runCatching false
-        val head = ByteArray(4)
-        file.inputStream().use { it.read(head) }
-        head.decodeToString() == "ftyp"
-    }.getOrDefault(false)
+    private fun validM4s(file: File): Boolean = VideoStore.isValidM4sFile(file)
 
     fun localAudio(mv: MvLink): File? {
         mv.localAudioPath?.takeIf { it.isNotBlank() }?.let { path ->

@@ -539,6 +539,83 @@ class DurationGuardTest {
         )
     }
 
+    // ---------- 晚到补校验（第 5 轮冒烟疑点3 配套，2026-11-28） ----------
+
+    /**
+     * 实锤形态：wy 九张机长版 325s 流起播时校验跳过（流时长未就绪），作为唯一候选
+     * 反复赢得竞速并多次触发 B站兜底，数分钟后下一次起播才被剔除。修复：跳过分支
+     * 安排晚到补校验（30s 有界窗口），就绪即按同一 ±5s 判据补记剔除。
+     */
+    @Test
+    fun `第5轮疑点3形态_wy长版325s_vs_表244s_按同一判据应剔除`() {
+        assertTrue(PlaybackCoordinator.durationOffWithin(streamDurMs = 325_000L, baselineMs = 244_000L))
+    }
+
+    @Test
+    fun `晚到补校验窗口量级（30s 收敛补记剔除，2s 步进轮询）`() {
+        assertEquals(30_000L, PlaybackCoordinator.LATE_DURATION_VERIFY_WINDOW_MS)
+        assertEquals(2_000L, PlaybackCoordinator.LATE_DURATION_VERIFY_STEP_MS)
+    }
+
+    // ---------- 兜底时长元数据口径（第 7 轮冒烟疑点4 配套，2026-11-28） ----------
+
+    /**
+     * 实锤形态：B站兜底起播传 null 时长 → 流自身时长晚到前 UI 回退声明时长（256s），
+     * 拖尾 95% 按声明换算 243137ms，实际流 292778ms → 落点 83%。修复：传 B站 API
+     * 自带的 MV 时长，元数据第一帧就可用；查找表基准不参与（豁免语义不变）。
+     */
+    @Test
+    fun `兜底时长元数据采用B站API自带时长（声明回退窗根除）`() {
+        assertEquals(292_778L, PlaybackCoordinator.fallbackItemDurationMs(292_778L))
+        assertEquals(216_000L, PlaybackCoordinator.fallbackItemDurationMs(216_000L))
+    }
+
+    @Test
+    fun `兜底时长API缺失或非正数回退null（刻意保留全流）`() {
+        assertNull(PlaybackCoordinator.fallbackItemDurationMs(null))
+        assertNull(PlaybackCoordinator.fallbackItemDurationMs(0L))
+        assertNull(PlaybackCoordinator.fallbackItemDurationMs(-1L))
+    }
+
+    // ---------- 预热选链基准（2026-12-20 全量回归第 1 轮首曲失败实锤） ----------
+    // 预热不带基准选链 → 锁定 364s 的 kw 错版本链；起播侧按池主导 237s ±5s 窗口把它
+    // 过滤掉，锁失效只能现场重解析，弱网下 20s 超时首曲未起播。预热必须与起播同口径。
+
+    @Test
+    fun `预热选链基准 实体时长被池主导纠正为完整版`() {
+        val pool = listOf(239_000L, 239_000L, 213_000L, 226_000L, 236_000L, 236_000L, 237_000L, 87_000L)
+        val baseline = DurationGuardPolicy.preflightBaseline(
+            songName = "预热基准测试曲",
+            artistName = "测试歌手",
+            entityDurationMs = 87_000L,
+            poolDurationsMs = pool,
+        )
+        assertEquals(237_000L, baseline)
+    }
+
+    @Test
+    fun `预热选链基准 无池样本时回退实体时长`() {
+        val baseline = DurationGuardPolicy.preflightBaseline(
+            songName = "预热基准无池",
+            artistName = "测试歌手",
+            entityDurationMs = 237_000L,
+            poolDurationsMs = emptyList(),
+        )
+        assertEquals(237_000L, baseline)
+    }
+
+    @Test
+    fun `预热选链基准 364s 错版本链在预热候选窗口外（起播侧必剔）`() {
+        val baseline = DurationGuardPolicy.preflightBaseline(
+            songName = "预热基准测试曲2",
+            artistName = "测试歌手",
+            entityDurationMs = 237_000L,
+            poolDurationsMs = listOf(237_000L, 239_000L, 236_000L, 238_000L, 235_000L, 364_000L),
+        )!!
+        assertTrue(DurationGuardPolicy.durationOffWithin(364_000L, baseline))
+        assertFalse(DurationGuardPolicy.durationOffWithin(239_000L, baseline))
+    }
+
     // ---------- 会话表清理 ----------
 
     private val seededKeys = mutableListOf<String>()

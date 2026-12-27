@@ -9,6 +9,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,9 +33,13 @@ class RaceDispatchGuardDeviceTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         assertTrue(context != null)
         coroutineScope {
-            // 占满共享 IO 池（设备/模拟器默认并行度 64；宁多勿少模拟风暴期排队形态）
+            // 占满共享 IO 池（设备/模拟器默认并行度 64；宁多勿少模拟风暴期排队形态）。
+            // 必须用可释放的 latch 而不是 Thread.sleep：取消打不断 sleep，
+            // 遗留的 80 个阻塞线程会把 IO 池占满整整 2.5s，
+            // 直接毁掉同进程后续的 concurrentRaceOrchestrations。
+            val release = java.util.concurrent.CountDownLatch(1)
             val blockers = (1..80).map {
-                launch(Dispatchers.IO) { Thread.sleep(2_500L) }
+                launch(Dispatchers.IO) { release.await(5, java.util.concurrent.TimeUnit.SECONDS) }
             }
             // 给阻塞协程时间真正拿到线程
             Thread.sleep(400L)
@@ -55,7 +60,9 @@ class RaceDispatchGuardDeviceTest {
                 )
                 assertTrue(collected.size <= 1)
             } finally {
-                blockers.forEach { it.cancel() }
+                release.countDown()
+                // 等阻塞线程真正归还线程池，不把污染带给后续用例
+                withTimeoutOrNull(5_000L) { blockers.forEach { it.join() } }
             }
         }
     }
@@ -78,7 +85,10 @@ class RaceDispatchGuardDeviceTest {
         val results = (1..2).map { n ->
             async(RaceDispatch.orchestration) {
                 RaceCollector.collectRace(budgetMs = 200L) { workerScope, sink ->
-                    workerScope.launch {
+                    // Production workers never inherit the 2-thread orchestration pool: they run
+                    // on Dispatchers.IO (see collectRace). Inheriting it here let one orchestration
+                    // occupy both ctl threads with sleeping workers -> [r1, null] on a loaded AVD.
+                    workerScope.launch(Dispatchers.IO) {
                         kotlinx.coroutines.delay(30L)
                         sink.emit("r$n")
                     }

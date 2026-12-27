@@ -1,5 +1,6 @@
 package com.yinyue.script
 
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -48,6 +49,43 @@ class LxScriptEngineTest {
             assertTrue("url=$url", url.startsWith("https://example.com/audio/320k.mp3?md5="))
             assertTrue("md5(abc) 应出现在 URL: $url", url.contains("900150983cd24fb0d6963f7d28e17f72"))
             assertTrue("baidu 状态码应为 200: $url", url.endsWith("status=200"))
+        }
+    }
+
+    @Test
+    fun `超时后晚到的结果被下一次同参数请求复用`() = runBlocking {
+        // 2026-12-05 三 AVD 实锤（第 2 类"大部分触发 B 站兜底"最后一环）：
+        // 1010 手机版单链 8s 超时 + ≤4s 预检，脚本侧合法耗时可达 12s；
+        // 外层若同值超时，脚本刚要换下一条好链就被掐断，结果被丢弃 →
+        // 每轮重发 → 每轮再超时。这里用 900ms 的慢脚本复现：第一次超时，
+        // 结果晚到后必须被同参数请求直接命中（不再重发）。
+        val slowScript = """
+            /**
+             * @name 慢返回源
+             * @version 1.0.0
+             */
+            lx.on(lx.EVENT_NAMES.request, async function ({ source, action, info }) {
+              if (action !== 'musicUrl') throw new Error('unsupported');
+              await new Promise(r => setTimeout(r, 600));
+              return 'https://example.com/slow/' + info.type + '.mp3';
+            });
+            lx.send(lx.EVENT_NAMES.inited, {
+              sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+            });
+        """.trimIndent()
+        LxScriptEngine().use { engine ->
+            engine.load(slowScript)
+            val first = runCatching {
+                engine.resolveMusicUrl("kw", "128k", """{"name":"x"}""", timeoutMs = 200L)
+            }
+            assertTrue("首次必须超时：${'$'}first", first.exceptionOrNull() is LxScriptTimeoutException)
+            // 等脚本侧真正完成（600ms）后再请求：必须命中晚到结果
+            kotlinx.coroutines.delay(1_200)
+            val startedAt = System.currentTimeMillis()
+            val url = engine.resolveMusicUrl("kw", "128k", """{"name":"x"}""", timeoutMs = 200L)
+            val cost = System.currentTimeMillis() - startedAt
+            assertEquals("https://example.com/slow/128k.mp3", url)
+            assertTrue("命中晚到结果必须立即返回（实际 ${'$'}cost ms）", cost < 100)
         }
     }
 
@@ -173,6 +211,26 @@ class LxScriptEngineTest {
     }
 
     @Test
+    fun `setTimeout 中发送 inited 的脚本也能完成加载`() = runBlocking {
+        // 统一音乐源等社区脚本用 setTimeout(100ms) 延迟发送 inited。
+        // 旧实现等 inited 之后才启动定时器泵 → 回调永不执行 → 加载 10s 超时失败。
+        val script = """
+            /**
+             * @name 延迟初始化源
+             */
+            setTimeout(function () {
+              lx.send(lx.EVENT_NAMES.inited, {
+                sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+              });
+            }, 50);
+        """.trimIndent()
+        LxScriptEngine().use { engine ->
+            val payload = engine.load(script)
+            assertTrue("延迟 inited 必须成功收到 sources", payload.sources.containsKey("kw"))
+        }
+    }
+
+    @Test
     fun `域名白名单拦截非白名单请求`() = runBlocking {
         // fixture 请求 www.baidu.com，不在白名单内 → handler 收到 err 后抛错 → 归一为 LxScriptRequestException
         LxScriptEngine(allowedHosts = setOf("api.allowed-only.com")).use { engine ->
@@ -249,4 +307,32 @@ class LxScriptEngineTest {
             )
             assertEquals("rejected", result)
         }
-    }}
+    }
+
+    @Test
+    fun `同参数并发请求在引擎报错时快速失败不挂死`() = runBlocking {
+        val failingScript = """
+            /**
+             * @name 报错源
+             */
+            lx.on(lx.EVENT_NAMES.request, async function () {
+              throw new Error('boom');
+            });
+            lx.send(lx.EVENT_NAMES.inited, { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });
+        """.trimIndent()
+        LxScriptEngine().use { engine ->
+            engine.load(failingScript)
+            val t0 = System.currentTimeMillis()
+            val d1 = async {
+                runCatching { engine.resolveMusicUrl("kw", "128k", musicInfoJson, timeoutMs = 15_000L) }
+            }
+            val d2 = async {
+                runCatching { engine.resolveMusicUrl("kw", "128k", musicInfoJson, timeoutMs = 15_000L) }
+            }
+            assertTrue(d1.await().isFailure)
+            assertTrue(d2.await().isFailure)
+            val elapsed = System.currentTimeMillis() - t0
+            assertTrue("并发共享报错应毫秒级快速失败，实际 ${elapsed}ms", elapsed < 5_000L)
+        }
+    }
+}

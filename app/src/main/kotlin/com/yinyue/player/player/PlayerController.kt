@@ -37,6 +37,23 @@ data class PlayerUiState(
      * isPlaying 的旧值会让 awaitPlaybackStart 误判新歌已起播（切歌竞态）。
      */
     val epoch: Int = 0,
+    /**
+     * 播放器原始状态（Player.STATE_*，默认 0 = STATE_IDLE）。
+     * 起播判定需要它区分"缓冲过又停止/播完"与"真的在起播"——
+     * 旧口径只看 bufferedPositionMs > 0，停止态残留缓冲会被误判成功（第 4 类问题审计）。
+     */
+    val playbackState: Int = 0,
+    /**
+     * 播放意图（Player.playWhenReady）。
+     *
+     * 第 3/4 类问题（2026-12-05 三 AVD 冒烟实锤）：用户暂停后播放器停在 READY、
+     * isPlaying=false、buffering=false，而切换窗口的 switching 可能还没收口；
+     * 看门狗只按「非播放 + 非缓冲 + switching」判定，会把**用户主动暂停**误判成
+     * 「起播链静默停摆」并断点重竞速，重播链随即把用户的尾部 seek 冲掉
+     * （5558 实测：seek 267792ms 后 0.5s 被重播拉回 180ms）。
+     * 看门狗必须同时要求播放意图仍为 true（playWhenReady=true）才接管。
+     */
+    val playWhenReady: Boolean = false,
 )
 
 /**
@@ -59,8 +76,23 @@ object PlayerController {
     val errors: SharedFlow<PlaybackErrorEvent> = _errors
 
     /** 一首播完（STATE_ENDED）：供队列自动续播（此前没有任何人监听，播完就停） */
-    private val _ended = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val ended: SharedFlow<Unit> = _ended
+    private val _ended = MutableSharedFlow<Int>(extraBufferCapacity = 1)
+    val ended: SharedFlow<Int> = _ended
+
+    /**
+     * Emits ENDED with the **installed stream epoch** at emission, not at collection time.
+     *
+     * Why `_state.value.epoch` instead of `lastStartEpoch`: user NEXT/point-play calls
+     * [supersedeInFlightChains] immediately (to cancel old failure chains), which advances
+     * `lastStartEpoch` while the old song is still installed on the player. If the old song
+     * ended in that window and we tagged it with `lastStartEpoch`, the event would look like
+     * the NEW request's ENDED and auto-advance over the user's selection. `_state.value.epoch`
+     * changes only when playUrl/playMv/stopAndClear actually installs / clears a stream, so an
+     * old stream always carries the old epoch and is dropped as stale.
+     */
+    private fun emitEnded() {
+        _ended.tryEmit(_state.value.epoch)
+    }
 
     /**
      * 最近一次播放错误（带重放）。
@@ -80,6 +112,29 @@ object PlayerController {
     /** 单调递增的播放纪元（见 PlayerUiState.epoch 注释） */
     private val epochCounter = java.util.concurrent.atomic.AtomicInteger(0)
     private fun nextEpoch(): Int = epochCounter.incrementAndGet()
+
+    /**
+     * 用户手势切歌/点播立即作废在途失败链（第 1 类"连续切歌"残留根因，2026-12-05 真机冒烟）：
+     * 旧实现只有真正 playUrl 起播才推进 lastStartEpoch；用户按 NEXT 后新歌还在解析，
+     * 上一首的"全部候选失败"链仍满足 supersededByNewerRequest=false，继续 autoSkip，
+     * 把用户刚选的歌覆盖掉（日志：NEXT→曲3 后旧链仍跳曲2→曲1）。
+     */
+    /**
+     * 用户 seek 接管序号：用户拖动进度条/车机 seek/±10s 快进退时递增，
+     * 用于通知仍在后台跑的慢轮/兜底链退出（不再覆盖正在播的流）。
+     * 刻意不复用 [lastStartEpoch]：用户 seek 仍在同一条播放流上，不能破坏
+     * `_state.value.epoch == lastStartEpoch` 不变量（否则 seek 后的播放错误
+     * 与静默停摆看门狗会被旧口径全部误杀）。
+     */
+    @Volatile var seekTakeoverSeq: Int = 0
+        private set
+    private val seekTakeoverCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun supersedeInFlightChains(): Int {
+        val epoch = nextEpoch()
+        lastStartEpoch = epoch
+        return epoch
+    }
 
     private var controller: MediaController? = null
     private var connected = false
@@ -122,7 +177,7 @@ object PlayerController {
             "YY-DEBUG",
             "自然过渡进占位项（live→blank，服务端捕获）= 前一曲播完 @${oldWindowStopPosMs}ms → 暂停+走续播链",
         )
-        _ended.tryEmit(Unit)
+        emitEnded()
     }
 
     /**
@@ -141,6 +196,31 @@ object PlayerController {
      */
     @Volatile var lastStartEpoch: Int = 0
         private set
+
+    /**
+     * 最近一次起播请求的媒体 URI（playUrl/playMv/replaceCurrentMediaItem 同步写入，
+     * stopAndClear 清除）。与 [pendingOldDurationMs] 一起构成时长归属守卫（第 3 轮冒烟
+     * 疑点4 实锤升级）：replaceMediaItem 会**立即**触发 onMediaItemTransition
+     * （reason=PLAYLIST_CHANGED）——state.currentUrl 在新源就绪**之前**就翻到新项，
+     * 第 2 轮的"过渡确认"守卫在该窗口形同虚设：轮询把上一曲流时长（九张机 B站流
+     * 244512ms）继续写进 state.durationMs → 进度条 max 钉死在上一曲，切歌后 95% 点击
+     * 恒落 232227ms（=244512×94.975%），长歌无法拖到真 95%。
+     * 新口径：请求在途期间，与请求前快照**同值**的时长不可信（可能是旧源仍在播），
+     * 一律拒收为 0；**不同值**的正时长才接受（=新源已解析出自己的时长）。请求前快照
+     * 与换曲后真值相同的巧合场景被拒收 → durationMs 保持 0 → UI 回退声明时长、
+     * 校验按设计跳过——数值上本就相等，无误伤面。
+     */
+    @Volatile
+    private var pendingItemUrl: String? = null
+
+    /**
+     * 起播请求时刻的时长快照（playUrl/playMv/replaceCurrentMediaItem 写入）。
+     * [acceptedDurationMs] 用它做"时长身份"判定：请求在途期间 raw == 快照 → 拒收。
+     * [DURATION_NO_WINDOW]（-1）= 同 URL 重播不设窗——旧 item 就是同一首歌，时长同值
+     * 属正常，重播期间照常接受（否则同曲重播的进度条基准会退化成声明时长）。
+     */
+    @Volatile
+    private var pendingOldDurationMs: Long = 0L
 
     private fun maybeResumeFromFocusLoss(reason: Int) {
         if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) return
@@ -177,6 +257,7 @@ object PlayerController {
                     _state.value = _state.value.copy(isPlaying = isPlaying)
                 }
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    _state.value = _state.value.copy(playWhenReady = playWhenReady)
                     maybeResumeFromFocusLoss(reason)
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -191,8 +272,15 @@ object PlayerController {
                         }} buffered=${c.bufferedPosition}",
                     )
                     _state.value = _state.value.copy(
+                        playbackState = playbackState,
+                        playWhenReady = c.playWhenReady,
                         buffering = playbackState == Player.STATE_BUFFERING,
-                        durationMs = if (c.duration > 0) c.duration else 0,
+                        durationMs = acceptedDurationMs(
+                            pendingItemUrl,
+                            _state.value.currentUrl,
+                            pendingOldDurationMs,
+                            c.duration,
+                        ),
                     )
                     if (playbackState == Player.STATE_ENDED) {
                         // 占位过渡 ENDED 回声抑制（第 2 轮冒烟 item4 实锤，2026-11-22）：
@@ -214,7 +302,7 @@ object PlayerController {
                                     "已发过占位过渡信号，播完判定以该信号为准）",
                             )
                         } else {
-                            _ended.tryEmit(Unit)
+                            emitEnded()
                         }
                     }
                 }
@@ -256,7 +344,12 @@ object PlayerController {
                         } else if (_state.value.isPlaying) {
                             _position.value = cc.currentPosition.coerceAtLeast(0)
                             _state.value = _state.value.copy(
-                                durationMs = if (cc.duration > 0) cc.duration else 0,
+                                durationMs = acceptedDurationMs(
+                                    pendingItemUrl,
+                                    _state.value.currentUrl,
+                                    pendingOldDurationMs,
+                                    cc.duration,
+                                ),
                                 bufferedPositionMs = cc.bufferedPosition.coerceAtLeast(0),
                             )
                         } else {
@@ -290,6 +383,13 @@ object PlayerController {
             return lastStartEpoch
         }
         val epoch = nextEpoch()
+        // 时长身份守卫：请求在途期间，与请求前时长同值的 raw 不可信（旧源仍在播），
+        // 由 acceptedDurationMs 拒收（见 pendingItemUrl/pendingOldDurationMs 注释）。
+        // 同 URL 重播不设窗：旧 item 就是同一首歌，时长同值属正常。
+        val sameUrlReplay = _state.value.currentUrl == url
+        pendingItemUrl = url
+        pendingOldDurationMs = if (sameUrlReplay) DURATION_NO_WINDOW
+        else (_state.value.durationMs.takeIf { it > 0 } ?: 0L)
         // 换歌：位置从 0 开始（否则进度条会在新歌开头短暂停在上一首的位置）；清掉 seek 回落保护
         seekHold.reset()
         _position.value = 0
@@ -302,6 +402,7 @@ object PlayerController {
             val c = controller ?: return@onMain
             _state.value = _state.value.copy(
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
+                playbackState = Player.STATE_BUFFERING,
             )
             val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
             // replaceMediaItem 直换当前项（2026-11-15 回滚 setMediaItem 实验）：
@@ -317,6 +418,7 @@ object PlayerController {
                 c.setMediaItem(item)
             }
             c.prepare()
+            _state.value = _state.value.copy(playWhenReady = true)
             c.play()
         }
         return epoch
@@ -332,7 +434,16 @@ object PlayerController {
         durationMs: Long? = null,
         coverUrl: String? = null,
     ): Int {
+        if (PlaceholderAdvance.isBlankPlaceholderUri(audioUrl)) {
+            android.util.Log.e("YY-DEBUG", "playMv 拒绝空 URL（len=${audioUrl.length}）title=$title")
+            return lastStartEpoch
+        }
         val epoch = nextEpoch()
+        // 时长身份守卫（同 playUrl）：MV 双流 item 的 URI = audioUrl
+        val sameUrlReplay = _state.value.currentUrl == audioUrl
+        pendingItemUrl = audioUrl
+        pendingOldDurationMs = if (sameUrlReplay) DURATION_NO_WINDOW
+        else (_state.value.durationMs.takeIf { it > 0 } ?: 0L)
         seekHold.reset()
         _position.value = startPositionMs.coerceAtLeast(0)
         lastAutoAdvanceEndedPosMs = null
@@ -344,6 +455,7 @@ object PlayerController {
             val c = controller ?: return@onMain
             _state.value = _state.value.copy(
                 epoch = epoch, bufferedPositionMs = 0, isPlaying = false, durationMs = 0, buffering = true,
+                playbackState = Player.STATE_BUFFERING,
             )
             val extras = MvPlaybackRequest(videoUrl, durationMs).toExtras()
             val item = MediaItem.Builder()
@@ -365,6 +477,7 @@ object PlayerController {
                 c.setMediaItem(item)
             }
             c.prepare()
+            _state.value = _state.value.copy(playWhenReady = true)
             c.play()
         }
         return epoch
@@ -404,19 +517,35 @@ object PlayerController {
      *  （原 URL 可能已恢复）。与 stopAndClear 的区别：不推进纪元、不清播放意图。 */
     fun pauseKeepItem() = onMain {
         val c = controller ?: return@onMain
-        if (c.isPlaying) c.pause()
+        // 缓冲中也要暂停：旧实现只在 isPlaying 时 pause，缓冲流会继续缓冲并稍后出声（错版本流禁音失败）
+        runCatching { c.pause() }
+        _state.value = _state.value.copy(playWhenReady = false)
         seekHold.reset()
     }
 
     /** 暂停并清空当前条目（切歌/播放失败时避免"歌名与声音不符"）；同时推进纪元，中断等待旧起播的协程 */
-    fun stopAndClear() = onMain {
-        val c = controller ?: return@onMain
-        _state.value = _state.value.copy(epoch = nextEpoch())
-        c.stop()
+    fun stopAndClear() {
+        val epoch = nextEpoch()
+        lastStartEpoch = epoch
         seekHold.reset()
         lastAutoAdvanceEndedPosMs = null
+        pendingItemUrl = null
+        pendingOldDurationMs = 0L
         _position.value = 0
-        _state.value = _state.value.copy(isPlaying = false, durationMs = 0, currentUrl = null)
+        onMain {
+            val c = controller ?: return@onMain
+            c.stop()
+            _state.value = _state.value.copy(
+                epoch = epoch,
+                isPlaying = false,
+                durationMs = 0,
+                currentUrl = null,
+                playbackState = Player.STATE_IDLE,
+                playWhenReady = false,
+                buffering = false,
+                bufferedPositionMs = 0,
+            )
+        }
     }
 
     fun replaceCurrentMediaItem(
@@ -436,6 +565,11 @@ object PlayerController {
         }
         val index = c.currentMediaItemIndex
         val item = PlaybackService.buildMediaItem(url, title, artist, durationMs, coverUrl)
+        // 时长身份守卫（同 playUrl）：MV 复核换 URL 后，与请求前同值的时长拒收
+        val sameUrlReplay = _state.value.currentUrl == url
+        pendingItemUrl = url
+        pendingOldDurationMs = if (sameUrlReplay) DURATION_NO_WINDOW
+        else (_state.value.durationMs.takeIf { it > 0 } ?: 0L)
         runCatching { c.replaceMediaItem(index, item) }
     }
 
@@ -447,23 +581,25 @@ object PlayerController {
     /** 进度条 seek 的回落保护（逻辑见 [SeekHold]） */
     private val seekHold = SeekHold()
 
-    fun seekTo(positionMs: Long) {
-        // clamp 到流实际时长内（2026-11-15 用户报告"点 2 次进度复现循环"+"seek 后半段暂停"）：
-        // UI 进度条按声明时长（平台元数据 254s）画，实际流/本地文件只有 239s——
-        // seek 落在流末尾之外 → 播放器 clamp 后立即 EOF → ENDED → 续播链又 seek 同一
-        // hold 残留值 → 无限 ENDED 循环。clamp 后 seek 永不超界，循环根除。
-        // clamp 的 duration 读取必须在主线程、与 c.seekTo 同一时刻（换歌竞态：
-        // playUrl 的 setMediaItem 尚未执行时 controller.duration 还是上一首的，
-        // 用上一首时长 clamp 新歌断点会算出错误目标）。
+    fun seekTo(positionMs: Long) = seekToImpl(positionMs, fromUser = true)
+
+    /** 协调器内部断点续播定位：不触发用户 seek 接管（否则会把自己刚启动的链判为被取代） */
+    internal fun seekToInternal(positionMs: Long) = seekToImpl(positionMs, fromUser = false)
+
+    private fun seekToImpl(positionMs: Long, fromUser: Boolean) {
+        if (fromUser) {
+            seekTakeoverSeq = seekTakeoverCounter.incrementAndGet()
+        }
         val holdTarget = positionMs.coerceAtLeast(0)
         seekHold.onSeek(holdTarget, System.currentTimeMillis())
         _position.value = holdTarget // 乐观更新：松手瞬间进度条就停在目标位置
-        android.util.Log.i("YY-SPEED", "seek → ${holdTarget}ms（本地乐观更新，等待播放器到位）")
+        val c = controller ?: return
+        runCatching { android.util.Log.i("YY-SPEED", "seek → ${holdTarget}ms（本地乐观更新，等待播放器到位）") }
         onMain {
-            val c = controller ?: return@onMain
-            val durMs = c.duration.takeIf { it > 0 }
-            val target = if (durMs != null) holdTarget.coerceIn(0L, durMs - 300) else holdTarget
-            c.seekTo(target)
+            val active = controller ?: c
+            val durMs = active.duration.takeIf { it > 0 }
+            val target = if (durMs != null) holdTarget.coerceIn(0L, (durMs - 300).coerceAtLeast(0L)) else holdTarget
+            active.seekTo(target)
         }
     }
 
@@ -486,16 +622,22 @@ object PlayerController {
         onPrevious?.invoke()
     }
 
-    fun seekForwardMs(ms: Long = 10_000L) = onMain {
-        val c = controller ?: return@onMain
-        val target = (c.currentPosition + ms.coerceAtLeast(1_000L))
-            .coerceAtMost(if (c.duration > 0) c.duration else Long.MAX_VALUE)
-        c.seekTo(target)
+    fun seekForwardMs(ms: Long = 10_000L) {
+        seekTakeoverSeq = seekTakeoverCounter.incrementAndGet()
+        onMain {
+            val c = controller ?: return@onMain
+            val target = (c.currentPosition + ms.coerceAtLeast(1_000L))
+                .coerceAtMost(if (c.duration > 0) c.duration else Long.MAX_VALUE)
+            c.seekTo(target)
+        }
     }
 
-    fun seekBackMs(ms: Long = 10_000L) = onMain {
-        val c = controller ?: return@onMain
-        c.seekTo((c.currentPosition - ms.coerceAtLeast(1_000L)).coerceAtLeast(0))
+    fun seekBackMs(ms: Long = 10_000L) {
+        seekTakeoverSeq = seekTakeoverCounter.incrementAndGet()
+        onMain {
+            val c = controller ?: return@onMain
+            c.seekTo((c.currentPosition - ms.coerceAtLeast(1_000L)).coerceAtLeast(0))
+        }
     }
 
     fun cycleRepeatMode() = onMain {
@@ -514,6 +656,34 @@ object PlayerController {
     }
 }
 
+/** 时长身份守卫的"不设窗"哨兵：同 URL 重播时旧 item 就是同一首歌，时长同值属正常 */
+internal const val DURATION_NO_WINDOW = -1L
+
+/**
+ * 时长身份守卫（纯函数，第 3 轮冒烟疑点4 实锤升级）：
+ * 请求在途（pendingItemUrl != null）期间，与请求前快照**同值**的时长不可信——
+ * replaceMediaItem 的无缝替换窗内 c.duration 仍是上一曲的，且 PLAYLIST_CHANGED 过渡
+ * 会**立即**把 state.currentUrl 翻到新项（第 2 轮的"过渡确认"信号在该窗口形同虚设：
+ * 九张机 B站流 244512ms 被持续写进 state.durationMs → 进度条 max 钉死上一曲，
+ * 切歌后 95% 点击恒落 232227ms）。口径：
+ * ①无请求在途 → 透传（raw>0 才接受）；
+ * ②确认 URL ≠ 请求 URL（首播 setMediaItem 的 playlist 更新前窗）→ 0；
+ * ③raw == 请求前快照（且快照非"不设窗"哨兵）→ 0——同值可能是旧源仍在播，
+ *   拒收让位给新源自己的时长；快照与真值巧合相等的场景拒收后 durationMs=0，
+ *   由 V01388 有界等待跳过校验、UI 回退声明时长——数值本就相等，无误伤面；
+ * ④其余正时长接受（新源已解析出自己的时长）。
+ */
+internal fun acceptedDurationMs(
+    pendingItemUrl: String?,
+    confirmedItemUrl: String?,
+    pendingOldDurationMs: Long,
+    rawDurationMs: Long,
+): Long = when {
+    pendingItemUrl == null -> rawDurationMs.takeIf { it > 0 } ?: 0L
+    confirmedItemUrl != pendingItemUrl -> 0L
+    rawDurationMs > 0 && pendingOldDurationMs != DURATION_NO_WINDOW && rawDurationMs == pendingOldDurationMs -> 0L
+    else -> rawDurationMs.takeIf { it > 0 } ?: 0L
+}
 
 
 

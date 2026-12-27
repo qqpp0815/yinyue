@@ -73,10 +73,12 @@ object VideoStore {
                     if (contentLength != null && written != contentLength) {
                         throw IllegalStateException("incomplete $written/$contentLength")
                     }
-                    val head = ByteArray(4)
-                    tmp.inputStream().use { it.read(head) }
-                    if (head.decodeToString() != "ftyp") {
-                        throw IllegalStateException("not an mp4 fragment (bad magic)")
+                    val head = ByteArray(12)
+                    val read = tmp.inputStream().use { it.read(head) }
+                    val actualHead = head.copyOf(read.coerceAtLeast(0))
+                    if (!acceptableM4sMagic(actualHead)) {
+                        val hex = actualHead.joinToString("") { "%02x".format(it) }
+                        throw IllegalStateException("not an mp4 fragment (bad magic: $hex)")
                     }
                 }
             if (target.exists()) target.delete()
@@ -122,4 +124,24 @@ object VideoStore {
     fun clearAll(context: Context) {
         rootDir(context).deleteRecursively()
     }
+
+    /**
+     * m4s 文件魔数校验：ISO BMFF box = [4字节 size][4字节 type]，因此类型在 offset=4。
+     * B站 DASH 常见定长文件以 ftyp 开头、纯媒体分段以 styp 开头；两者都合法。
+     * 旧实现误把 offset=0 的 4 字节当 type（实际是 size 字节），导致合法 m4s 全被判
+     * 坏文件（真机日志 `not an mp4 fragment (bad magic)`）。
+     */
+    internal fun acceptableM4sMagic(head: ByteArray): Boolean {
+        if (head.size < 8) return false
+        val type = String(head, 4, 4, Charsets.US_ASCII)
+        return type == "ftyp" || type == "styp"
+    }
+
+    /** 本地缓存 m4s 有效性（MvSourceStore 复用同一口径，避免两处校验漂移） */
+    internal fun isValidM4sFile(file: File): Boolean = runCatching {
+        if (!file.exists() || file.length() < 64) return@runCatching false
+        val head = ByteArray(12)
+        val n = file.inputStream().use { it.read(head) }
+        acceptableM4sMagic(head.copyOf(n.coerceAtLeast(0)))
+    }.getOrDefault(false)
 }

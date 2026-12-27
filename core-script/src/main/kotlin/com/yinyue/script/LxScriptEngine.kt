@@ -17,6 +17,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -83,6 +85,28 @@ class LxScriptEngine(
     private val pendingResults = ConcurrentHashMap<Long, CompletableDeferred<String>>()
     private val idCounter = AtomicLong(1)
 
+    /**
+     * 晚到结果复用（2026-12-05 三 AVD 实锤，第 2 类"大部分触发 B 站兜底"最后一环）：
+     *
+     * 1010 手机版脚本单链 httpGet 超时 8s、成功链还要再做一次 ≤4s 的可播放性预检，
+     * 因此一次 `musicUrl` 的**合法**耗时上限是 ~12s（首链失败后还要串行换下一条）。
+     * 旧实现外层 `withTimeout(8s)` 与脚本单链超时**同值**：脚本刚超时、正要切下一条
+     * 好链时被外层掐断，`pendingResults.remove(id)` 把已经/即将产出的结果一并丢弃；
+     * 下一轮只能从头再发一次请求，于是日志出现「每轮 8s 超时 → 8 条候选全灭 → B 站兜底」，
+     * 而 9s 后同一个 kw 请求 818ms 就成功（脚本内部已把坏链打入冷却）。
+     *
+     * 修复：外层超时不再等于脚本内部预算（见 [DEFAULT_REQUEST_TIMEOUT_MS]）；且超时后
+     * **保留**在途请求，JS 侧迟到完成的结果按 (source, quality, musicInfo) 缓存
+     * [LATE_RESULT_TTL_MS]，下一次同参数请求直接命中，不再重复打网络。
+     */
+    private data class LateResult(val url: String, val atMs: Long)
+
+    /** 同参数在途请求：多轮编排（竞速/慢轮/收尾/救场）复用同一个 JS 请求，不重复打网络 */
+    private data class PendingRequest(val deferred: CompletableDeferred<String>, val startedAtMs: Long)
+
+    private val lateResults = ConcurrentHashMap<String, LateResult>()
+    private val pendingByKey = ConcurrentHashMap<String, PendingRequest>()
+
     var header: LxScriptHeader? = null
         private set
     var initedPayload: LxInitedPayload? = null
@@ -137,9 +161,11 @@ class LxScriptEngine(
             withContext(engineDispatcher) {
                 withReadGate { qjs.evaluate<Unit>(script + "\n;void 0") }
             }
-            // 定时器泵在 inited 之后才启动：加载期（混淆脚本的字符串解码很重）插队求值会拖慢甚至拖超时
-            val payload = withTimeout(initTimeoutMs) { deferred.await() }
+            // 定时器泵必须在等待 inited 前启动：部分脚本（统一音乐源等）用 setTimeout
+            // 延迟发送 inited；旧实现等 inited 后才启动泵 → 永远等不到 → 10s 超时加载失败。
+            // 脚本求值已完成，泵只按 300ms tick 驱动已登记的定时器，不会插队加载期求值。
             startTimerPump(qjs)
+            val payload = withTimeout(initTimeoutMs) { deferred.await() }
             return payload
         } catch (e: Exception) {
             close()
@@ -179,9 +205,39 @@ class LxScriptEngine(
         timeoutMs: Long = defaultRequestTimeoutMs,
     ): String {
         val qjs = quickJs ?: error("engine not loaded")
+        val lateKey = listOf(source, quality, musicInfoJson).joinToString("\u0000")
+        lateResults[lateKey]?.let { hit ->
+            if (System.currentTimeMillis() - hit.atMs <= LATE_RESULT_TTL_MS) return hit.url
+            lateResults.remove(lateKey, hit)
+        }
+        // 同参数请求在途 → 直接等它，不再提交第二份（2026-12-05 三 AVD 实锤：
+        // 每轮编排都重发同一请求，脚本每次都要重新走 8s 超时 + 4s 预检，永远等不到结果）。
+        val now = System.currentTimeMillis()
+        pendingByKey[lateKey]?.let { pending ->
+            if (now - pending.startedAtMs <= PENDING_MAX_AGE_MS) {
+                return awaitPending(pending.deferred, timeoutMs)
+            }
+            pendingByKey.remove(lateKey, pending)
+        }
         val deferred = CompletableDeferred<String>()
         val id = idCounter.getAndIncrement()
+        val mine = PendingRequest(deferred, now)
+        val raced = pendingByKey.putIfAbsent(lateKey, mine)
+        if (raced != null) {
+            return awaitPending(raced.deferred, timeoutMs)
+        }
         pendingResults[id] = deferred
+        // 结果无论是否被本次等待接走，都登记为"晚到可用"：本次已超时的情况下，
+        // 下一轮同参数请求直接命中，避免"每轮重发 → 每轮再超时"的死亡螺旋。
+        deferred.invokeOnCompletion { cause ->
+            pendingResults.remove(id)
+            pendingByKey.remove(lateKey, mine)
+            if (cause == null) {
+                runCatching {
+                    rememberLateResult(lateKey, parseMusicUrlResult(deferred.getCompleted()))
+                }
+            }
+        }
         val argsJson = gson.toJson(
             mapOf(
                 "source" to source,
@@ -212,16 +268,23 @@ class LxScriptEngine(
                 deferred.await()
             }
         } catch (e: TimeoutCancellationException) {
-            pendingResults.remove(id)
+            // 外部（编排预算）取消 ≠ 脚本超时：原样抛出，让上层区分"预算用完"与"脚本挂死"，
+            // 也避免把 8.5s 的编排取消伪装成「脚本请求超时（20000ms）」误导定位。
+            if (!currentCoroutineContext().isActive) throw e
+            // 本引擎自身超时：刻意不 remove——JS 侧仍在跑，迟到结果由 invokeOnCompletion 登记。
             throw LxScriptTimeoutException("脚本请求超时（${timeoutMs}ms）")
         } catch (e: LxScriptRequestException) {
             pendingResults.remove(id)
+            pendingByKey.remove(lateKey, mine)
+            deferred.completeExceptionally(e)
             throw e
         } catch (e: QuickJsException) {
             pendingResults.remove(id)
-            throw LxScriptRequestException("脚本执行失败: ${e.message}")
+            pendingByKey.remove(lateKey, mine)
+            val wrapped = LxScriptRequestException("脚本执行失败: ${e.message}")
+            deferred.completeExceptionally(wrapped)
+            throw wrapped
         }
-        pendingResults.remove(id)
         return parseMusicUrlResult(resultJson)
     }
 
@@ -255,11 +318,26 @@ class LxScriptEngine(
         }
         quickJs = null
         initDeferred = null
+        val closedErr = kotlinx.coroutines.CancellationException("engine closed")
+        pendingResults.values.forEach { it.cancel(closedErr) }
+        pendingByKey.values.forEach { it.deferred.cancel(closedErr) }
         pendingResults.clear()
+        pendingByKey.clear()
+        lateResults.clear()
         runCatching { engineExecutor.shutdownNow() }
     }
 
     private companion object {
+        /**
+         * 晚到结果有效期：脚本内部链路冷却 10 分钟，但请求结果只代表"这一刻的直链"，
+         * 取 60s 足够覆盖编排侧的重试窗口，又不至于把过期直链当新鲜结果。
+         */
+        const val LATE_RESULT_TTL_MS = 60_000L
+        const val LATE_RESULT_MAX_ENTRIES = 64
+
+        /** 在途请求最大存活：超过即视为脚本挂死，允许重新提交（防陈旧条目永久阻塞） */
+        const val PENDING_MAX_AGE_MS = 90_000L
+
         /** 引擎线程栈：64MB，给 QuickJS 解析器递归留足余量（配合 ScriptGuard 深度上限） */
         const val ENGINE_STACK_BYTES: Long = 64L * 1024 * 1024
 
@@ -485,6 +563,24 @@ class LxScriptEngine(
                 return null
             }
         })
+    }
+
+    /** 等待同参数在途请求；超时只停止等待，不取消底层 JS 请求 */
+    private suspend fun awaitPending(deferred: CompletableDeferred<String>, timeoutMs: Long): String =
+        try {
+            withTimeout(timeoutMs) { deferred.await() }.let(::parseMusicUrlResult)
+        } catch (e: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            throw LxScriptTimeoutException("脚本请求超时（${timeoutMs}ms）")
+        }
+
+    private fun rememberLateResult(key: String, url: String) {
+        if (lateResults.size > LATE_RESULT_MAX_ENTRIES) {
+            val now = System.currentTimeMillis()
+            lateResults.entries.removeIf { now - it.value.atMs > LATE_RESULT_TTL_MS }
+            if (lateResults.size > LATE_RESULT_MAX_ENTRIES) lateResults.clear()
+        }
+        lateResults[key] = LateResult(url, System.currentTimeMillis())
     }
 
     private fun jStr(s: String): String = gson.toJson(s)

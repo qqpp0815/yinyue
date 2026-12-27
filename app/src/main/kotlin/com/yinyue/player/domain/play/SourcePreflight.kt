@@ -25,8 +25,8 @@ import java.io.File
  * 约束：仅预热前 [MAX_SONGS] 首、**并发 [CONCURRENCY] 首同时进行**、可被新的搜索取消；
  * 不产生任何平台批量请求（请求量 = 每个源最多 1 次，与"点播时再取链"相同，只是提前发生）。
  */
-object SourcePreflight {
 
+object SourcePreflight {
     /** 预热歌曲数上限。此前只有 8 首且串行，排在第 9 首之后的歌点播时仍是现场取链（体感慢）。 */
     private const val MAX_SONGS = 20
 
@@ -99,23 +99,32 @@ object SourcePreflight {
         precache: Boolean = false,
     ) {
         val music = db.musicDao().findById(musicId) ?: return
+        val allLinks = db.audioLinkDao().listValidByMusicOrdered(musicId)
+        val baseline = DurationGuardPolicy.preflightBaseline(
+            songName = music.songName,
+            artistName = music.artistName,
+            entityDurationMs = music.durationMs,
+            poolDurationsMs = allLinks.mapNotNull { it.durationMs },
+        )
         val links = SourceOrdering.ordered(
-            links = db.audioLinkDao().listValidByMusicOrdered(musicId),
+            links = allLinks,
             platformPriority = priorities,
             localFileExists = { it.localPath?.let { p -> File(p).exists() } == true },
+            baselineDurationMs = baseline,
         )
         // 已是本地缓存：无需预热（本地文件 0 延迟起播）
         val hasLocal = links.any {
             it.cacheState == CacheState.LOCAL && it.localPath?.let { p -> File(p).exists() } == true
         }
-        if (hasLocal) return
         val candidate = links.firstOrNull { link ->
             MusicUrlResolver.cachedCombo(link.id) != null || MusicUrlResolver.hasFreshLock(link)
-        } ?: links.firstNotNullOfOrNull { link ->
-            runCatching { resolver.prewarm(link, music) }
-                .getOrNull()
-                ?.let { link }
-        }
+        } ?: links
+            .distinctBy { it.platform }
+            .firstNotNullOfOrNull { link ->
+                runCatching { resolver.prewarm(link, music) }.getOrDefault(false)
+                    .takeIf { it }
+                    ?.let { link }
+            }
         if (candidate != null) {
             writeDefaultSource(db, music, candidate)
             if (precache) {
